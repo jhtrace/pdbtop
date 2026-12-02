@@ -722,10 +722,20 @@ fn table(
 ) -> Option<RowKey> {
     let width = ui.available_width();
     let fixed: f32 = columns.iter().map(|c| c.width).sum();
-    let flex = (width - fixed).max(160.0);
+    // On a narrow window the fixed columns shrink so every column stays
+    // visible; the function column keeps at least MIN_FLEX.
+    const MIN_FLEX: f32 = 160.0;
+    let shrink = ((width - MIN_FLEX) / fixed).min(1.0);
+    let flex = (width - fixed * shrink).max(MIN_FLEX);
     let widths: Vec<f32> = columns
         .iter()
-        .map(|c| if c.width == 0.0 { flex } else { c.width })
+        .map(|c| {
+            if c.width == 0.0 {
+                flex
+            } else {
+                c.width * shrink
+            }
+        })
         .collect();
 
     let (header, _) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::hover());
