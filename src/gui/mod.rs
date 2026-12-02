@@ -722,7 +722,7 @@ impl App {
             Column::new("WAITED", 130.0, true),
             Column::new("COUNT", 70.0, true),
             Column::new("LONGEST", 90.0, true),
-            Column::new("KIND", 150.0, false),
+            Column::new("KIND", 170.0, false),
             Column::new("FUNCTION", 0.0, false),
             Column::new("SOURCE", 230.0, false),
             Column::new("MODULE", 150.0, false),
