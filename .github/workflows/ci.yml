@@ -64,6 +64,41 @@ jobs:
       - name: Demo mode runs
         run: .\target\release\pdbtop.exe --demo --heap --seconds 2
 
+      - name: The window opens and stays up
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          function Save-Screen($path) {
+            $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $image = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+            $graphics = [System.Drawing.Graphics]::FromImage($image)
+            $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+            $image.Save($path)
+          }
+          New-Item -ItemType Directory -Force screenshots | Out-Null
+
+          $demo = Start-Process -FilePath .\target\release\pdbtop.exe -ArgumentList "--demo", "--pid", "4242" -PassThru
+          Start-Sleep -Seconds 10
+          Save-Screen screenshots\demo.png
+          if ($demo.HasExited) { throw "the demo window closed by itself (exit code $($demo.ExitCode))" }
+          Stop-Process -Id $demo.Id
+
+          $busy = Start-Process -FilePath tests\busy\busy.exe -ArgumentList 60 -PassThru
+          $window = Start-Process -FilePath .\target\release\pdbtop.exe -ArgumentList "--name", "busy", "--source", "tests\busy" -PassThru
+          Start-Sleep -Seconds 12
+          Save-Screen screenshots\busy.png
+          if ($window.HasExited) { throw "the window closed by itself (exit code $($window.ExitCode))" }
+          Stop-Process -Id $window.Id
+          Stop-Process -Id $busy.Id -ErrorAction SilentlyContinue
+
+      - name: Keep the screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: screenshots
+          if-no-files-found: ignore
+
   linux:
     runs-on: ubuntu-latest
     steps:

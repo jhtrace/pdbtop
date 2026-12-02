@@ -6,6 +6,15 @@ pdbtop samples every CPU about 1000 times a second and shows, live, which
 functions are using the CPU right now, with the source file and line from
 your PDBs. No recording step, no trace files, nothing to open afterwards.
 
+It is one exe with nothing to install. Double-click it, pick your process
+on the left, and click a function to see the call stacks that led there
+and the hot line in your source. The Heap memory tab shows which code
+holds memory.
+
+![pdbtop window](docs/window.png)
+
+The same view works in a terminal, and as a text report for scripts:
+
 ```
 pdbtop   CPU busy 27.2%   last 5s   40000 samples
 scanner.exe (4242)  CPU 25.4%  private 182.0 MB  working set 240.0 MB
@@ -16,22 +25,23 @@ TOTAL%  PROC%   FUNCTION                 SOURCE           MODULE        PROCESS
   2.50   10.15  Scanner::ScanFile        scanner.cpp:62   scanner.exe   scanner.exe (4242)
 ```
 
-Press Enter on a row to see the call stacks that led there and the source
-around the hot line.
-
 ## Usage
 
-Open a terminal with "Run as administrator" (kernel CPU sampling needs it),
-then:
+Kernel CPU sampling needs administrator rights. Started without them,
+the window offers to restart itself as administrator. In a terminal, open
+it with "Run as administrator", then:
 
 ```
-pdbtop                      every process on the machine
-pdbtop --name myapp         only myapp.exe
-pdbtop --pid 1234           only process 1234
-pdbtop --name myapp --heap  also show which call stacks hold heap memory
+pdbtop                      open the window
+pdbtop --name myapp         open the window with myapp.exe picked
+pdbtop --demo               made-up data, to try it without admin rights
+pdbtop --tui --name myapp   the live view in the terminal instead
+pdbtop --tui --name myapp --heap    also show which call stacks hold heap memory
 pdbtop --name myapp --seconds 10    sample for 10 seconds, print a text report
-pdbtop --demo               made-up data, to try the screen without admin rights
 ```
+
+PDB and source folders can be added in the window, or given with
+`--symbols` and `--source` (see [Symbols](#symbols)).
 
 The columns:
 
@@ -44,7 +54,7 @@ Time spent in the kernel (system calls, page faults) is counted against the
 user function that made the call, because that is the code you can change.
 Samples that never reached user code show as `[kernel]`.
 
-Keys: arrows to move, Enter for call stacks and source, Esc to go back,
+Keys in the terminal view: arrows to move, Enter for call stacks and source, Esc to go back,
 `m` to switch between CPU and memory (with `--heap`), `p` to pause, `q` to quit.
 
 ## Memory: who holds it

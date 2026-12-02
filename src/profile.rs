@@ -112,6 +112,20 @@ impl Window {
         self.ticks.len()
     }
 
+    /// All samples in the window, idle included.
+    pub fn samples(&self) -> u64 {
+        self.ticks.iter().map(|tick| tick.samples).sum()
+    }
+
+    /// Samples per process over the window.
+    pub fn process_samples(&self) -> HashMap<u32, u64> {
+        let mut totals = HashMap::new();
+        for (pid, _, count) in self.stacks() {
+            *totals.entry(pid).or_default() += count;
+        }
+        totals
+    }
+
     fn stacks(&self) -> impl Iterator<Item = (u32, &Vec<u64>, u64)> {
         self.ticks
             .iter()

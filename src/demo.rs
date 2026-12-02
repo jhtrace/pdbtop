@@ -25,6 +25,17 @@ const FUNCTIONS: &[(u64, &str, &str, u32)] = &[
     ),
 ];
 
+const PROCESSES: &[(u32, &str)] = &[
+    (4, "System"),
+    (77, "other.exe"),
+    (612, "svchost.exe"),
+    (1180, "explorer.exe"),
+    (2316, "Code.exe"),
+    (DEMO_PID, "demo.exe"),
+    (5120, "msedge.exe"),
+    (6004, "devenv.exe"),
+];
+
 pub struct DemoSystem {
     second: u64,
     heap: Option<HeapLedger>,
@@ -139,6 +150,24 @@ impl System for DemoSystem {
     fn heap_snapshot(&mut self) -> Option<HeapSnapshot> {
         self.heap.as_ref().map(HeapLedger::snapshot)
     }
+
+    fn processes(&mut self) -> Vec<(u32, String)> {
+        PROCESSES
+            .iter()
+            .map(|(pid, name)| (*pid, name.to_string()))
+            .collect()
+    }
+
+    fn start_heap(&mut self, _pids: &[u32]) -> Result<(), String> {
+        self.heap = Some(HeapLedger::default());
+        Ok(())
+    }
+
+    fn stop_heap(&mut self) {
+        self.heap = None;
+    }
+
+    fn set_symbol_folders(&mut self, _folders: &[String]) {}
 }
 
 #[cfg(test)]

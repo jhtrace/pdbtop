@@ -98,6 +98,7 @@ fn trusted_tail(path: &str) -> Vec<&str> {
 }
 
 /// A numbered source line.
+#[derive(Clone)]
 pub struct SourceLine {
     pub number: u32,
     pub text: String,

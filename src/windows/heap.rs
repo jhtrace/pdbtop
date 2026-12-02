@@ -50,6 +50,7 @@ impl HeapSession {
             return Err("--heap needs a running process; none matched --pid or --name".to_string());
         }
         let pids = &pids[..pids.len().min(MAX_PIDS)];
+        *lock_recorder() = HeapRecorder::default();
 
         let mut properties = SessionProperties::new();
         properties.properties.BufferSize = BUFFER_SIZE_KB;
