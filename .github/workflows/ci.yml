@@ -46,6 +46,13 @@ jobs:
           if ($first -notmatch "burn_cpu") { throw "expected burn_cpu as the hottest function, got: $first" }
           if ($first -notmatch "busy.cpp:") { throw "expected a source line in busy.cpp, got: $first" }
 
+          $frame = Get-Content report.txt | Where-Object { $_ -match "^Stack frame of burn_cpu: (\d+) bytes" } | Select-Object -First 1
+          if (-not $frame) { throw "no stack frame for burn_cpu in the report" }
+          $null = $frame -match "(\d+) bytes"
+          if ([int]$Matches[1] -lt 4096) { throw "expected a frame of at least 4096 bytes, got: $frame" }
+          $history = Get-Content report.txt | Where-Object { $_ -match "^\s+4096\s+history\s" }
+          if (-not $history) { throw "expected the 4096 byte history array among the locals" }
+
       - name: Find the code holding heap memory with pdbtop --heap
         shell: pwsh
         run: |

@@ -281,6 +281,8 @@ pub struct HeapRow {
     pub process: String,
     pub function: String,
     pub module: String,
+    /// An address inside the function, for looking up its stack frame.
+    pub address: u64,
     pub file: Option<String>,
     pub line: u32,
     pub live_bytes: u64,
@@ -328,7 +330,8 @@ pub fn build_heap_report(
         if !filter.matches(stack.pid, resolver) {
             continue;
         }
-        let (_, location) = blame(stack.pid, &stack.frames, resolver);
+        let (index, location) = blame(stack.pid, &stack.frames, resolver);
+        let address = stack.frames.get(index).copied().unwrap_or(0);
         let key = (
             stack.pid,
             location.module.clone(),
@@ -339,6 +342,7 @@ pub fn build_heap_report(
             process: resolver.process_name(stack.pid),
             function: location.function.clone(),
             module: location.module.clone(),
+            address,
             file: None,
             line: 0,
             live_bytes: 0,

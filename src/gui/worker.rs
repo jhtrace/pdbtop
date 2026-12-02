@@ -15,7 +15,9 @@ use eframe::egui;
 
 use crate::folders;
 use crate::memory::{HeapRow, build_heap_report, heap_call_paths};
-use crate::profile::{CallPath, Filter, Location, Row, Window, build_report, call_paths};
+use crate::profile::{
+    CallPath, Filter, Location, Row, StackFrame, Window, build_report, call_paths,
+};
 use crate::source::{self, SourceLine, SourceMap};
 use crate::ui::System;
 
@@ -118,6 +120,8 @@ pub struct Model {
     pub paths: Vec<PathView>,
     pub frame: Option<Location>,
     pub source: Option<SourceView>,
+    /// Stack frame of the selected row's function.
+    pub stack_frame: Option<StackFrame>,
 
     pub symbol_folders: Vec<PathBuf>,
     pub source_folders: Vec<PathBuf>,
@@ -145,6 +149,7 @@ pub fn spawn(
                 ..Model::default()
             },
             settings,
+            frame_for: None,
         };
         worker.run(start, commands);
     })
@@ -157,6 +162,8 @@ struct Worker {
     source_map: SourceMap,
     /// The model being built; copied out on publish.
     state: Model,
+    /// Which row and address `state.stack_frame` belongs to.
+    frame_for: Option<(RowKey, u64)>,
     settings: Settings,
 }
 
@@ -237,6 +244,8 @@ impl Worker {
             Command::SetSymbolFolders(folders) => {
                 system.set_symbol_folders(&pdb_folder_list(&folders));
                 state.symbol_folders = folders;
+                // New PDBs can add variables to the frame already shown.
+                self.frame_for = None;
             }
             Command::SetSourceFolders(folders) => {
                 self.source_map =
@@ -316,6 +325,7 @@ impl Worker {
         // Call stacks and source for the selected row.
         let mut paths = Vec::new();
         let mut hot = None;
+        let mut address = None;
         if let Some(key) = &self.state.row {
             match self.state.view {
                 View::Cpu => {
@@ -326,6 +336,7 @@ impl Worker {
                         .find(|r| same_row(key, r.pid, &r.function, &r.module))
                     {
                         hot = Some((row.file.clone(), row.line));
+                        address = Some(row.address);
                         paths = call_paths(&self.window, row, system, CALL_PATHS_SHOWN)
                             .into_iter()
                             .map(|path| path_view(path, |n| format!("{n} samples")))
@@ -341,6 +352,7 @@ impl Worker {
                             .find(|r| same_row(key, r.pid, &r.function, &r.module)),
                     ) {
                         hot = Some((row.file.clone(), row.line));
+                        address = Some(row.address);
                         paths = heap_call_paths(snapshot, row, system, CALL_PATHS_SHOWN)
                             .into_iter()
                             .map(|path| {
@@ -352,11 +364,26 @@ impl Worker {
             }
         }
         self.state.paths = paths;
+        self.update_stack_frame(address, system);
         if let Some(frame) = &self.state.frame {
             hot = Some((frame.file.clone(), frame.line));
         }
         self.state.source = hot.map(|(file, line)| self.read_source(file, line));
         self.publish();
+    }
+
+    /// Looked up once per selected row; the PDB does not change while
+    /// the program runs.
+    fn update_stack_frame(&mut self, address: Option<u64>, system: &mut dyn System) {
+        let key = self.state.row.clone().zip(address);
+        if key == self.frame_for {
+            return;
+        }
+        self.state.stack_frame = match &key {
+            Some((row, address)) if *address != 0 => system.stack_frame(row.pid, *address),
+            _ => None,
+        };
+        self.frame_for = key;
     }
 
     fn read_source(&self, file: Option<String>, line: u32) -> SourceView {

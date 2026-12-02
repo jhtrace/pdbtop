@@ -23,7 +23,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::session::wide;
-use crate::profile::Location;
+use crate::profile::{Location, StackFrame};
 use crate::text::printable;
 
 /// How often we re-read a process's module list when an address is not
@@ -87,6 +87,16 @@ impl Symbols {
         let location = self.resolve(pid, address);
         self.cache.insert((pid, address), location.clone());
         location
+    }
+
+    /// Stack frame size and variables of the function at `address`.
+    pub fn stack_frame(&mut self, pid: u32, address: u64) -> Option<StackFrame> {
+        let handle = self.process(pid)?;
+        if module_name(handle, address).is_none() {
+            self.refresh_modules(pid);
+            module_name(handle, address)?;
+        }
+        Some(super::frame::stack_frame(handle, address))
     }
 
     fn resolve(&mut self, pid: u32, address: u64) -> Location {
