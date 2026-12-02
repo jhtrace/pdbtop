@@ -160,7 +160,10 @@ it has had, with a chart over time. While waits are recorded it also shows
 how long each thread ran and waited, and which thread woke which. The Map
 view draws this as a slowly turning 3D picture: a ball per thread, bigger
 for more CPU, with dots running from the thread that woke to the one it
-woke. Drag to turn it and click a ball to see that thread's details.
+woke. It covers the time picked above the table (everything, the last
+minute, or a stretch dragged on the chart), and it is only drawn while it
+is open, so it costs nothing during a measurement. Drag to turn it and
+click a ball to see that thread's details.
 What the threads pass to each other is not visible to a profiler; the map
 shows who hands work to whom.
 

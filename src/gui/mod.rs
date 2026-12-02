@@ -88,7 +88,7 @@ impl App {
             scrolled_to: None,
             show_frame: false,
             drag_from: None,
-            thread_table: false,
+            thread_table: true,
             thread_map: map::ThreadMap::default(),
         }
     }
