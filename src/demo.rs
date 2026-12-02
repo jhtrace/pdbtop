@@ -48,7 +48,12 @@ impl Resolver for DemoSystem {
     }
 
     fn process_name(&mut self, pid: u32) -> String {
-        if pid == DEMO_PID { "demo.exe" } else { "other.exe" }.to_string()
+        if pid == DEMO_PID {
+            "demo.exe"
+        } else {
+            "other.exe"
+        }
+        .to_string()
     }
 }
 
@@ -79,7 +84,7 @@ impl System for DemoSystem {
     }
 
     fn memory(&mut self, pid: u32) -> Option<Memory> {
-        (pid == DEMO_PID).then(|| Memory {
+        (pid == DEMO_PID).then_some(Memory {
             private_bytes: 182 * 1024 * 1024,
             working_set: 240 * 1024 * 1024,
         })

@@ -13,9 +13,10 @@ use std::thread;
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, FALSE, TRUE};
 use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 use windows_sys::Win32::System::Diagnostics::Etw::{
-    CLASSIC_EVENT_ID, CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_HEADER_FLAG_64_BIT_HEADER,
-    EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG_PROFILE, EVENT_TRACE_LOGFILEW,
-    EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE, OpenTraceW,
+    CLASSIC_EVENT_ID, CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW,
+    EVENT_HEADER_FLAG_64_BIT_HEADER, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP,
+    EVENT_TRACE_FLAG_PROFILE, EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES,
+    EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE, OpenTraceW,
     PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, ProcessTrace, StartTraceW,
     TraceSetInformation, TraceStackTracingInfo, WNODE_FLAG_TRACED_GUID,
 };
@@ -79,7 +80,8 @@ impl Session {
         stop_session();
 
         let mut session = SessionProperties::new();
-        session.properties.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE;
+        session.properties.LogFileMode =
+            EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE;
         session.properties.EnableFlags = EVENT_TRACE_FLAG_PROFILE;
         session.properties.BufferSize = BUFFER_SIZE_KB;
         session.properties.MinimumBuffers = MIN_BUFFERS;
@@ -183,7 +185,8 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     let record = unsafe { &*record };
     let header = &record.EventHeader;
     let opcode = header.EventDescriptor.Opcode;
-    let is_sample = same_guid(&header.ProviderId, &PERF_INFO_GUID) && opcode == SAMPLED_PROFILE_OPCODE;
+    let is_sample =
+        same_guid(&header.ProviderId, &PERF_INFO_GUID) && opcode == SAMPLED_PROFILE_OPCODE;
     let is_stack = same_guid(&header.ProviderId, &STACK_WALK_GUID) && opcode == STACK_WALK_OPCODE;
     if !is_sample && !is_stack {
         return;
@@ -213,7 +216,9 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
 
 /// A panic while holding the lock must not stop sampling for good.
 fn lock_recorder() -> std::sync::MutexGuard<'static, Recorder> {
-    RECORDER.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    RECORDER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn same_guid(a: &GUID, b: &GUID) -> bool {

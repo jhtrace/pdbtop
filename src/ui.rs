@@ -11,8 +11,8 @@ use ratatui::widgets::{Block, Paragraph, Row as TableRow, Table, TableState};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::profile::{
-    CallPath, Filter, KERNEL_FUNCTION, Location, Report, Resolver, Row, Tick, Window,
-    build_report, call_paths,
+    CallPath, Filter, KERNEL_FUNCTION, Location, Report, Resolver, Row, Tick, Window, build_report,
+    call_paths,
 };
 use crate::source::{self, SourceMap};
 
@@ -82,7 +82,11 @@ pub fn print_report(system: &mut dyn System, options: &Options, seconds: u64, to
         println!();
         println!("  call path {} ({} samples)", index + 1, path.samples);
         for frame in &path.frames {
-            println!("    {:<50} {}", cut(&frame.function, 50), frame_source(frame));
+            println!(
+                "    {:<50} {}",
+                cut(&frame.function, 50),
+                frame_source(frame)
+            );
         }
     }
 }
@@ -138,18 +142,18 @@ fn live_loop(
         terminal.draw(|frame| draw(frame, &mut screen, system, options))?;
 
         let timeout = next_refresh.saturating_duration_since(Instant::now());
-        if event::poll(timeout)? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind != KeyEventKind::Press {
-                    continue;
-                }
-                let ctrl_c =
-                    key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
-                if ctrl_c || key.code == KeyCode::Char('q') {
-                    return Ok(());
-                }
-                handle_key(key.code, &mut screen, system, options);
+        if event::poll(timeout)?
+            && let Event::Key(key) = event::read()?
+        {
+            if key.kind != KeyEventKind::Press {
+                continue;
             }
+            let ctrl_c =
+                key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
+            if ctrl_c || key.code == KeyCode::Char('q') {
+                return Ok(());
+            }
+            handle_key(key.code, &mut screen, system, options);
         }
 
         if Instant::now() >= next_refresh {
@@ -170,12 +174,26 @@ fn refresh(screen: &mut Screen, system: &mut dyn System, options: &Options) {
     let index = screen
         .selected
         .as_ref()
-        .and_then(|key| screen.report.rows.iter().position(|row| row_key(row) == *key))
+        .and_then(|key| {
+            screen
+                .report
+                .rows
+                .iter()
+                .position(|row| row_key(row) == *key)
+        })
         .unwrap_or(0);
     select(screen, index);
 
+    // Keep the open detail view in step with the new numbers.
     if let Some(detail) = &screen.detail {
-        let row = detail.row.clone();
+        let key = row_key(&detail.row);
+        let row = screen
+            .report
+            .rows
+            .iter()
+            .find(|row| row_key(row) == key)
+            .cloned()
+            .unwrap_or_else(|| detail.row.clone());
         screen.detail = Some(build_detail(&screen.window, row, system, options));
     }
 }
@@ -225,7 +243,10 @@ fn row_key(row: &Row) -> (u32, String, String) {
 
 fn build_detail(window: &Window, row: Row, system: &mut dyn System, options: &Options) -> Detail {
     let paths = call_paths(window, &row, system, CALL_PATHS_SHOWN);
-    let source_path = row.file.as_deref().map(|file| options.source_map.apply(file));
+    let source_path = row
+        .file
+        .as_deref()
+        .map(|file| options.source_map.apply(file));
     let source = match &source_path {
         Some(path) => source::read_around(path, row.line, SOURCE_CONTEXT),
         None => Err("no line information (is the PDB next to the binary?)".to_string()),
