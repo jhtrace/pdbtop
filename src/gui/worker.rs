@@ -16,7 +16,7 @@ use eframe::egui;
 use crate::folders;
 use crate::memory::{HeapRow, build_heap_report, heap_call_paths};
 use crate::profile::{
-    CallPath, Filter, Location, Row, StackFrame, Window, build_report, call_paths,
+    CallPath, Filter, Location, Period, Row, StackFrame, Window, build_report, call_paths,
 };
 use crate::source::{self, SourceLine, SourceMap};
 use crate::ui::System;
@@ -37,7 +37,7 @@ pub struct Settings {
     pub symbol_folders: Vec<PathBuf>,
     pub source_folders: Vec<PathBuf>,
     pub source_maps: Vec<String>,
-    pub window_seconds: usize,
+    pub period: Period,
     pub heap: bool,
 }
 
@@ -61,6 +61,9 @@ pub enum Command {
     SelectRow(Option<RowKey>),
     ShowFrame(Location),
     SetView(View),
+    SetPeriod(Period),
+    /// Start counting again from now.
+    Reset,
     SetSymbolFolders(Vec<PathBuf>),
     SetSourceFolders(Vec<PathBuf>),
     TrackHeap(bool),
@@ -95,7 +98,9 @@ pub struct Model {
     pub view: View,
 
     pub busy_percent: f64,
-    pub window_seconds: usize,
+    pub period: Period,
+    /// Seconds the table covers.
+    pub seconds: usize,
     /// Whole machine CPU %, oldest first, one point a second.
     pub busy_history: VecDeque<f32>,
     /// CPU % of the selected process.
@@ -138,11 +143,11 @@ pub fn spawn(
         let mut worker = Worker {
             model,
             ctx,
-            window: Window::new(settings.window_seconds),
+            window: Window::new(settings.period),
             source_map: SourceMap::new(&settings.source_maps, settings.source_folders.clone())
                 .unwrap_or_default(),
             state: Model {
-                window_seconds: settings.window_seconds,
+                period: settings.period,
                 symbol_folders: settings.symbol_folders.clone(),
                 source_folders: settings.source_folders.clone(),
                 view: if settings.heap { View::Heap } else { View::Cpu },
@@ -150,6 +155,7 @@ pub fn spawn(
             },
             settings,
             frame_for: None,
+            names: HashMap::new(),
         };
         worker.run(start, commands);
     })
@@ -162,6 +168,8 @@ struct Worker {
     source_map: SourceMap,
     /// The model being built; copied out on publish.
     state: Model,
+    /// Name of each process id seen, to notice when an id is reused.
+    names: HashMap<u32, String>,
     /// Which row and address `state.stack_frame` belongs to.
     frame_for: Option<(RowKey, u64)>,
     settings: Settings,
@@ -263,6 +271,15 @@ impl Worker {
                     }
                 }
             }
+            Command::SetPeriod(period) => {
+                self.window.set_period(period);
+                state.period = period;
+            }
+            Command::Reset => {
+                // Samples taken before the click still sit in the recorder.
+                system.take_tick();
+                self.window.reset();
+            }
             Command::Pause(paused) => state.paused = paused,
         }
     }
@@ -300,7 +317,9 @@ impl Worker {
 
         let report = build_report(&self.window, &filter, system);
         self.state.busy_percent = report.busy_percent;
+        self.state.seconds = report.seconds;
         self.state.cpu_rows = report.rows;
+        self.forget_reused_pids(system);
         self.state.processes = process_rows(&self.window, system);
         self.state.selected_name = self.state.selected.map(|pid| system.process_name(pid));
         self.state.private_bytes = self
@@ -370,6 +389,18 @@ impl Worker {
         }
         self.state.source = hot.map(|(file, line)| self.read_source(file, line));
         self.publish();
+    }
+
+    /// A process id that now belongs to a program with another name was
+    /// reused; the old program's samples must not count for the new one.
+    /// Samples of programs that simply exited are kept, to look at later.
+    fn forget_reused_pids(&mut self, system: &mut dyn System) {
+        for (pid, name) in system.processes() {
+            match self.names.insert(pid, name.clone()) {
+                Some(old) if old != name => self.window.forget(pid),
+                _ => {}
+            }
+        }
     }
 
     /// Looked up once per selected row; the PDB does not change while

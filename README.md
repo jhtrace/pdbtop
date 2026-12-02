@@ -46,6 +46,12 @@ to the terminal you started it from, but an interactive prompt does not
 wait for it: pipe it (`| more`, or `| Out-Host` in PowerShell) or redirect
 it to a file.
 
+The table adds up everything since pdbtop started, so rows settle down
+instead of jumping around. Above the table, `1 min` and `5 s` show only the
+recent past, and `Reset` starts counting again from now, for example right
+before you start the slow part of your program. In the terminal and the
+text report, `--window 5` shows only the last 5 seconds.
+
 PDB and source folders can be added in the window, or given with
 `--symbols` and `--source` (see [Symbols](#symbols)).
 

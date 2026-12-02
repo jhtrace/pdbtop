@@ -86,35 +86,89 @@ impl Recorder {
     }
 }
 
-/// The last few ticks. The table is computed over all of them, so numbers
-/// move smoothly instead of jumping every second.
+/// How much time the table covers.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Period {
+    /// Everything since the start or the last reset. Rows settle down
+    /// as samples pile up, so the table is easy to read.
+    #[default]
+    All,
+    /// The last few seconds, to watch the program change.
+    Last(usize),
+}
+
+/// Seconds kept one by one for `Period::Last`.
+pub const RECENT_SECONDS: usize = 60;
+
+/// The samples the table is computed from: a running total since the
+/// start (or the last reset), and the last minute second by second.
+#[derive(Default)]
 pub struct Window {
-    ticks: VecDeque<Tick>,
-    size: usize,
+    total: Tick,
+    total_seconds: usize,
+    recent: VecDeque<Tick>,
+    period: Period,
 }
 
 impl Window {
-    pub fn new(size: usize) -> Self {
+    pub fn new(period: Period) -> Self {
         Window {
-            ticks: VecDeque::new(),
-            size: size.max(1),
+            period,
+            ..Default::default()
         }
     }
 
     pub fn push(&mut self, tick: Tick) {
-        if self.ticks.len() == self.size {
-            self.ticks.pop_front();
+        self.total.samples += tick.samples;
+        self.total.idle_samples += tick.idle_samples;
+        for (key, count) in &tick.stacks {
+            *self.total.stacks.entry(key.clone()).or_default() += count;
         }
-        self.ticks.push_back(tick);
+        self.total_seconds += 1;
+        if self.recent.len() == RECENT_SECONDS {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(tick);
     }
 
+    pub fn set_period(&mut self, period: Period) {
+        self.period = period;
+    }
+
+    /// Forgets the samples of one process.
+    pub fn forget(&mut self, pid: u32) {
+        for tick in std::iter::once(&mut self.total).chain(self.recent.iter_mut()) {
+            tick.stacks.retain(|(stack_pid, _), _| *stack_pid != pid);
+        }
+    }
+
+    /// Forgets everything; counting starts again from now.
+    pub fn reset(&mut self) {
+        *self = Window::new(self.period);
+    }
+
+    /// The seconds the table covers.
     pub fn seconds(&self) -> usize {
-        self.ticks.len()
+        match self.period {
+            Period::All => self.total_seconds,
+            Period::Last(seconds) => seconds.min(self.recent.len()),
+        }
+    }
+
+    fn ticks(&self) -> Box<dyn Iterator<Item = &Tick> + '_> {
+        match self.period {
+            Period::All => Box::new(std::iter::once(&self.total)),
+            Period::Last(seconds) => Box::new(self.recent.iter().rev().take(seconds.max(1))),
+        }
     }
 
     /// All samples in the window, idle included.
     pub fn samples(&self) -> u64 {
-        self.ticks.iter().map(|tick| tick.samples).sum()
+        self.ticks().map(|tick| tick.samples).sum()
+    }
+
+    fn idle_samples(&self) -> u64 {
+        self.ticks().map(|tick| tick.idle_samples).sum()
     }
 
     /// Samples per process over the window.
@@ -127,8 +181,7 @@ impl Window {
     }
 
     fn stacks(&self) -> impl Iterator<Item = (u32, &Vec<u64>, u64)> {
-        self.ticks
-            .iter()
+        self.ticks()
             .flat_map(|tick| tick.stacks.iter())
             .map(|((pid, frames), count)| (*pid, frames, *count))
     }
@@ -265,8 +318,8 @@ fn percent(part: u64, whole: u64) -> f64 {
 }
 
 pub fn build_report(window: &Window, filter: &Filter, resolver: &mut dyn Resolver) -> Report {
-    let samples: u64 = window.ticks.iter().map(|tick| tick.samples).sum();
-    let idle: u64 = window.ticks.iter().map(|tick| tick.idle_samples).sum();
+    let samples = window.samples();
+    let idle = window.idle_samples();
 
     let mut process_samples: HashMap<u32, u64> = HashMap::new();
     let mut leaf_samples: HashMap<(u32, Option<u64>), u64> = HashMap::new();
@@ -486,7 +539,7 @@ mod tests {
         recorder.add_stack(stack(5, 9, 2, &[0x3000]));
         recorder.add_stack(stack(6, 7, 1, &[0xFFFF_F800_0000_1000]));
 
-        let mut window = Window::new(5);
+        let mut window = Window::new(Period::Last(5));
         window.push(recorder.take_tick());
         window
     }
@@ -547,7 +600,7 @@ mod tests {
 
     #[test]
     fn window_drops_old_ticks() {
-        let mut window = Window::new(2);
+        let mut window = Window::new(Period::Last(2));
         for _ in 0..3 {
             window.push(Tick {
                 samples: 1,
@@ -555,5 +608,29 @@ mod tests {
             });
         }
         assert_eq!(window.seconds(), 2);
+        assert_eq!(window.samples(), 2);
+    }
+
+    #[test]
+    fn window_keeps_a_running_total_until_reset() {
+        let mut window = Window::new(Period::All);
+        for _ in 0..100 {
+            let mut tick = Tick {
+                samples: 10,
+                ..Tick::default()
+            };
+            tick.stacks.insert((1, vec![0x1000]), 3);
+            window.push(tick);
+        }
+        assert_eq!(window.seconds(), 100);
+        assert_eq!(window.samples(), 1000);
+        assert_eq!(window.process_samples()[&1], 300);
+
+        window.set_period(Period::Last(5));
+        assert_eq!(window.samples(), 50);
+
+        window.reset();
+        assert_eq!(window.samples(), 0);
+        assert_eq!(window.seconds(), 0);
     }
 }

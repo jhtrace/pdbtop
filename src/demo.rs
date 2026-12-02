@@ -208,12 +208,12 @@ impl System for DemoSystem {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::{Filter, Window, build_report};
+    use crate::profile::{Filter, Period, Window, build_report};
 
     #[test]
     fn demo_top_row_is_the_token_reader() {
         let mut system = DemoSystem::new(false);
-        let mut window = Window::new(3);
+        let mut window = Window::new(Period::All);
         for _ in 0..3 {
             window.push(system.take_tick());
         }

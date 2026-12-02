@@ -97,6 +97,20 @@ pub fn load_fonts(ctx: &egui::Context) {
             }
         }
     }
+    // Segoe UI and Consolas have no Korean, Japanese or Chinese letters.
+    // These fonts come with Windows and fill in for them.
+    for file in ["malgun.ttf", "YuGothM.ttc", "msyh.ttc"] {
+        if let Some(bytes) = read(file) {
+            fonts
+                .font_data
+                .insert(file.to_string(), Arc::new(FontData::from_owned(bytes)));
+            for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                if let Some(list) = fonts.families.get_mut(&family) {
+                    list.push(file.to_string());
+                }
+            }
+        }
+    }
     ctx.set_fonts(fonts);
 }
 
