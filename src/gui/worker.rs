@@ -320,10 +320,18 @@ impl Worker {
     }
 
     fn apply(&mut self, command: Command, system: &mut dyn System) {
-        if let Command::Record(on) = command {
-            self.record(on, system);
-            return;
+        let new_process = matches!(command, Command::SelectProcess(_));
+        self.apply_to_state(command, system);
+        // The threads of the newly picked process, not the last one's.
+        if new_process {
+            self.alive.clear();
+            if let Some(pid) = self.state.selected {
+                self.update_threads(pid, system);
+            }
         }
+    }
+
+    fn apply_to_state(&mut self, command: Command, system: &mut dyn System) {
         let state = &mut self.state;
         match command {
             Command::SelectProcess(pid) => {
@@ -399,7 +407,7 @@ impl Worker {
                     }
                 }
             }
-            Command::Record(_) => {}
+            Command::Record(on) => self.record(on, system),
             Command::Pause(paused) => {
                 if state.paused && !paused {
                     self.stale_waits = WAITS_DELAY + 1;
@@ -637,11 +645,15 @@ impl Worker {
         }
         self.alive = threads.iter().map(|t| t.tid).collect();
         for thread in threads {
-            self.thread_names.entry(thread.tid).or_insert_with(|| {
-                let start =
-                    (thread.start_address != 0).then(|| system.locate(pid, thread.start_address));
-                (thread.name, start)
-            });
+            match self.thread_names.get_mut(&thread.tid) {
+                // A thread can name itself after it started.
+                Some((name, _)) => *name = thread.name,
+                None => {
+                    let start = (thread.start_address != 0)
+                        .then(|| system.locate(pid, thread.start_address));
+                    self.thread_names.insert(thread.tid, (thread.name, start));
+                }
+            }
         }
     }
 
