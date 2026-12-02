@@ -37,13 +37,13 @@ pub struct Tick {
 /// timestamp and thread. We hold the last stack back until we know the
 /// next event is not its continuation.
 #[derive(Default)]
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub struct Recorder {
     tick: Tick,
     pending: Option<StackWalk>,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 impl Recorder {
     pub fn add_sample(&mut self, sample: Sample) {
         self.tick.samples += 1;

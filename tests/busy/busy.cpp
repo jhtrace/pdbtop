@@ -6,7 +6,9 @@
 //   busy.exe 30 lock     two threads fight over one lock: wait_for_lock
 //                        waits while hold_lock has it
 //
-// Build with symbols:  cl /nologo /O2 /Zi /EHsc busy.cpp /link /DEBUG
+// Build with symbols:
+//   Windows:  cl /nologo /O2 /Zi /EHsc busy.cpp /link /DEBUG
+//   Linux:    g++ -O2 -g -pthread -o busy busy.cpp
 
 #include <chrono>
 #include <cstdio>
@@ -16,11 +18,17 @@
 #include <thread>
 #include <vector>
 
+#ifdef _MSC_VER
+#define NOINLINE __declspec(noinline)
+#else
+#define NOINLINE __attribute__((noinline))
+#endif
+
 volatile unsigned long long g_sink;
 
 // The volatile array stays on the stack even in an optimized build, so CI
 // can check that pdbtop reports a 4 KB local and a frame of at least that.
-__declspec(noinline) unsigned long long burn_cpu(unsigned long long rounds)
+NOINLINE unsigned long long burn_cpu(unsigned long long rounds)
 {
     volatile unsigned long long history[512];
     unsigned long long value = 1;
@@ -34,7 +42,7 @@ __declspec(noinline) unsigned long long burn_cpu(unsigned long long rounds)
 // Holds on to everything it allocates, like a cache that never evicts.
 static std::vector<char*> g_kept;
 
-__declspec(noinline) void keep_buffers()
+NOINLINE void keep_buffers()
 {
     char* buffer = new char[64 * 1024];
     std::memset(buffer, 1, 64 * 1024);
@@ -42,7 +50,7 @@ __declspec(noinline) void keep_buffers()
 }
 
 // Allocates and frees right away. Should not show up as held memory.
-__declspec(noinline) void churn()
+NOINLINE void churn()
 {
     char* buffer = static_cast<char*>(std::malloc(4096));
     buffer[0] = 1;
@@ -54,7 +62,7 @@ __declspec(noinline) void churn()
 // wait_for_lock spends most of its time blocked behind it.
 static std::mutex g_lock;
 
-__declspec(noinline) void hold_lock()
+NOINLINE void hold_lock()
 {
     {
         std::lock_guard<std::mutex> guard(g_lock);
@@ -65,7 +73,7 @@ __declspec(noinline) void hold_lock()
     g_sink = g_sink + 1;
 }
 
-__declspec(noinline) void wait_for_lock()
+NOINLINE void wait_for_lock()
 {
     std::lock_guard<std::mutex> guard(g_lock);
     g_sink = g_sink + 1;
