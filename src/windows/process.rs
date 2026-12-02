@@ -1,0 +1,132 @@
+//! Small process and token helpers.
+
+use std::mem;
+use std::ptr;
+
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+use windows_sys::Win32::Security::{
+    AdjustTokenPrivileges, GetTokenInformation, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+    SE_PRIVILEGE_ENABLED, SE_SYSTEM_PROFILE_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION,
+    TOKEN_PRIVILEGES, TOKEN_QUERY, TokenElevation,
+};
+use windows_sys::Win32::System::ProcessStatus::{
+    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+
+use super::symbols::from_wide;
+use crate::ui::Memory;
+
+/// Closes a handle when it goes out of scope.
+struct Handle(HANDLE);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: we own this handle.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+fn own_token(access: u32) -> Option<Handle> {
+    let mut token: HANDLE = ptr::null_mut();
+    // SAFETY: GetCurrentProcess returns a pseudo handle; token is an out pointer.
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut token) };
+    (ok != 0).then_some(Handle(token))
+}
+
+pub fn is_elevated() -> bool {
+    let Some(token) = own_token(TOKEN_QUERY) else {
+        return false;
+    };
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut size = 0u32;
+    // SAFETY: the buffer is a TOKEN_ELEVATION of the size we pass.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenElevation,
+            ptr::addr_of_mut!(elevation).cast(),
+            mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut size,
+        )
+    };
+    ok != 0 && elevation.TokenIsElevated != 0
+}
+
+/// Kernel CPU sampling needs SeSystemProfilePrivilege. Administrators
+/// have it, but it starts disabled.
+pub fn enable_profile_privilege() -> Result<(), String> {
+    let token = own_token(TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY)
+        .ok_or("could not open the process token")?;
+    let mut luid = LUID {
+        LowPart: 0,
+        HighPart: 0,
+    };
+    // SAFETY: SE_SYSTEM_PROFILE_NAME is a static wide string.
+    if unsafe { LookupPrivilegeValueW(ptr::null(), SE_SYSTEM_PROFILE_NAME, &mut luid) } == 0 {
+        return Err("could not look up SeSystemProfilePrivilege".to_string());
+    }
+    let privileges = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: SE_PRIVILEGE_ENABLED,
+        }],
+    };
+    // SAFETY: `privileges` is a valid one-entry TOKEN_PRIVILEGES.
+    let ok = unsafe {
+        AdjustTokenPrivileges(token.0, 0, &privileges, 0, ptr::null_mut(), ptr::null_mut())
+    };
+    if ok == 0 {
+        return Err("could not enable SeSystemProfilePrivilege".to_string());
+    }
+    Ok(())
+}
+
+pub fn process_name(pid: u32) -> String {
+    match pid {
+        0 => return "Idle".to_string(),
+        4 => return "System".to_string(),
+        _ => {}
+    }
+    // SAFETY: plain Win32 calls; the handle is closed by `Handle`.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return format!("pid {pid}");
+        }
+        let handle = Handle(handle);
+        let mut buffer = [0u16; 1024];
+        let mut size = buffer.len() as u32;
+        if QueryFullProcessImageNameW(handle.0, PROCESS_NAME_WIN32, buffer.as_mut_ptr(), &mut size) == 0 {
+            return format!("pid {pid}");
+        }
+        let path = from_wide(&buffer[..size as usize]);
+        path.rsplit('\\').next().unwrap_or(&path).to_string()
+    }
+}
+
+pub fn memory(pid: u32) -> Option<Memory> {
+    // SAFETY: plain Win32 calls; the counters struct size is passed in.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let handle = Handle(handle);
+        let mut counters: PROCESS_MEMORY_COUNTERS_EX = mem::zeroed();
+        counters.cb = mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        let ok = GetProcessMemoryInfo(
+            handle.0,
+            ptr::addr_of_mut!(counters).cast::<PROCESS_MEMORY_COUNTERS>(),
+            counters.cb,
+        );
+        (ok != 0).then(|| Memory {
+            private_bytes: counters.PrivateUsage as u64,
+            working_set: counters.WorkingSetSize as u64,
+        })
+    }
+}

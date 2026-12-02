@@ -1,0 +1,31 @@
+[package]
+name = "pdbtop"
+version = "0.1.0"
+edition = "2024"
+description = "Live view of the hottest functions on Windows, with source lines from your PDBs"
+license = "MIT"
+repository = "https://github.com/jhtrace/pdbtop"
+readme = "README.md"
+keywords = ["profiler", "windows", "etw", "pdb", "performance"]
+categories = ["command-line-utilities", "development-tools::profiling"]
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+ratatui = "0.30"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

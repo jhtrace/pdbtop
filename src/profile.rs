@@ -1,0 +1,496 @@
+//! Turning raw samples into the table pdbtop shows.
+//!
+//! Nothing in here talks to Windows, so it can be tested anywhere. The
+//! Windows side feeds a `Recorder` from the ETW callback and implements
+//! `Resolver` with DbgHelp.
+
+use std::collections::{HashMap, VecDeque};
+use std::mem;
+
+use crate::events::{Sample, StackWalk};
+
+/// Addresses at or above this are kernel addresses on x64 Windows.
+const KERNEL_START: u64 = 0xFFFF_8000_0000_0000;
+
+/// Name used for samples that never left kernel code.
+pub const KERNEL_FUNCTION: &str = "[kernel]";
+
+fn is_kernel(address: u64) -> bool {
+    address >= KERNEL_START
+}
+
+/// Samples gathered during one refresh interval.
+#[derive(Default)]
+pub struct Tick {
+    /// Every sample on every CPU, idle included.
+    pub samples: u64,
+    pub idle_samples: u64,
+    /// (process id, frames) -> how many samples had exactly that stack.
+    pub stacks: HashMap<(u32, Vec<u64>), u64>,
+}
+
+/// Collects events as they arrive from ETW.
+///
+/// When a sample lands in kernel code, Windows can report the kernel part
+/// and the user part of the stack as two separate events with the same
+/// timestamp and thread. We hold the last stack back until we know the
+/// next event is not its continuation.
+#[derive(Default)]
+pub struct Recorder {
+    tick: Tick,
+    pending: Option<StackWalk>,
+}
+
+impl Recorder {
+    pub fn add_sample(&mut self, sample: Sample) {
+        self.tick.samples += 1;
+        if sample.thread_id == 0 {
+            self.tick.idle_samples += 1;
+        }
+    }
+
+    pub fn add_stack(&mut self, stack: StackWalk) {
+        if let Some(pending) = &mut self.pending {
+            if pending.timestamp == stack.timestamp && pending.thread_id == stack.thread_id {
+                pending.frames.extend(stack.frames);
+                return;
+            }
+        }
+        self.flush_pending();
+        self.pending = Some(stack);
+    }
+
+    /// Hands over everything collected since the last call.
+    pub fn take_tick(&mut self) -> Tick {
+        self.flush_pending();
+        mem::take(&mut self.tick)
+    }
+
+    fn flush_pending(&mut self) {
+        let Some(stack) = self.pending.take() else {
+            return;
+        };
+        // Process 0 is the idle process. It is already counted by add_sample.
+        if stack.process_id == 0 || stack.frames.is_empty() {
+            return;
+        }
+        *self
+            .tick
+            .stacks
+            .entry((stack.process_id, stack.frames))
+            .or_default() += 1;
+    }
+}
+
+/// The last few ticks. The table is computed over all of them, so numbers
+/// move smoothly instead of jumping every second.
+pub struct Window {
+    ticks: VecDeque<Tick>,
+    size: usize,
+}
+
+impl Window {
+    pub fn new(size: usize) -> Self {
+        Window {
+            ticks: VecDeque::new(),
+            size: size.max(1),
+        }
+    }
+
+    pub fn push(&mut self, tick: Tick) {
+        if self.ticks.len() == self.size {
+            self.ticks.pop_front();
+        }
+        self.ticks.push_back(tick);
+    }
+
+    pub fn seconds(&self) -> usize {
+        self.ticks.len()
+    }
+
+    fn stacks(&self) -> impl Iterator<Item = (u32, &Vec<u64>, u64)> {
+        self.ticks
+            .iter()
+            .flat_map(|tick| tick.stacks.iter())
+            .map(|((pid, frames), count)| (*pid, frames, *count))
+    }
+}
+
+/// Where an address points: function, module and, if the PDB has it,
+/// the source line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Location {
+    pub function: String,
+    pub module: String,
+    pub file: Option<String>,
+    pub line: u32,
+}
+
+impl Location {
+    fn kernel() -> Self {
+        Location {
+            function: KERNEL_FUNCTION.to_string(),
+            module: "kernel".to_string(),
+            file: None,
+            line: 0,
+        }
+    }
+}
+
+/// Looks up symbols and process names. Implemented with DbgHelp on Windows
+/// and with a fake in tests.
+pub trait Resolver {
+    fn locate(&mut self, pid: u32, address: u64) -> Location;
+    fn process_name(&mut self, pid: u32) -> String;
+}
+
+/// Which processes to show. Empty means all of them.
+#[derive(Default)]
+pub struct Filter {
+    pub pid: Option<u32>,
+    pub name: Option<String>,
+}
+
+impl Filter {
+    fn matches(&self, pid: u32, resolver: &mut dyn Resolver) -> bool {
+        if let Some(wanted) = self.pid {
+            if pid != wanted {
+                return false;
+            }
+        }
+        if let Some(wanted) = &self.name {
+            let name = resolver.process_name(pid);
+            let with_exe = format!("{wanted}.exe");
+            if !name.eq_ignore_ascii_case(wanted) && !name.eq_ignore_ascii_case(&with_exe) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// One line of the table: a function in a process.
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub pid: u32,
+    pub process: String,
+    pub function: String,
+    pub module: String,
+    /// The source line inside this function that got the most samples.
+    pub file: Option<String>,
+    pub line: u32,
+    pub samples: u64,
+    /// Share of all CPU time on the machine (all cores, idle included).
+    pub total_percent: f64,
+    /// Share of the time this process spent on a CPU.
+    pub process_percent: f64,
+}
+
+pub struct Report {
+    pub rows: Vec<Row>,
+    pub busy_percent: f64,
+    pub samples: u64,
+    pub seconds: usize,
+}
+
+/// The innermost frame in user code, or None if the sample never left
+/// the kernel. We blame user code because that is what the user can change.
+fn user_leaf(frames: &[u64]) -> Option<u64> {
+    frames.iter().copied().find(|address| !is_kernel(*address))
+}
+
+fn locate_leaf(pid: u32, frames: &[u64], resolver: &mut dyn Resolver) -> Location {
+    match user_leaf(frames) {
+        Some(address) => resolver.locate(pid, address),
+        None => Location::kernel(),
+    }
+}
+
+fn percent(part: u64, whole: u64) -> f64 {
+    if whole == 0 {
+        0.0
+    } else {
+        part as f64 * 100.0 / whole as f64
+    }
+}
+
+pub fn build_report(window: &Window, filter: &Filter, resolver: &mut dyn Resolver) -> Report {
+    let samples: u64 = window.ticks.iter().map(|tick| tick.samples).sum();
+    let idle: u64 = window.ticks.iter().map(|tick| tick.idle_samples).sum();
+
+    let mut process_samples: HashMap<u32, u64> = HashMap::new();
+    let mut leaf_samples: HashMap<(u32, Option<u64>), u64> = HashMap::new();
+    for (pid, frames, count) in window.stacks() {
+        if !filter.matches(pid, resolver) {
+            continue;
+        }
+        *process_samples.entry(pid).or_default() += count;
+        *leaf_samples.entry((pid, user_leaf(frames))).or_default() += count;
+    }
+
+    // Group addresses into functions, and remember which line was hottest.
+    struct Group {
+        location: Location,
+        samples: u64,
+        line_samples: HashMap<(Option<String>, u32), u64>,
+    }
+    let mut groups: HashMap<(u32, String, String), Group> = HashMap::new();
+    for ((pid, address), count) in leaf_samples {
+        let location = match address {
+            Some(address) => resolver.locate(pid, address),
+            None => Location::kernel(),
+        };
+        let key = (pid, location.module.clone(), location.function.clone());
+        let group = groups.entry(key).or_insert_with(|| Group {
+            location: location.clone(),
+            samples: 0,
+            line_samples: HashMap::new(),
+        });
+        group.samples += count;
+        *group
+            .line_samples
+            .entry((location.file.clone(), location.line))
+            .or_default() += count;
+    }
+
+    let mut rows: Vec<Row> = groups
+        .into_iter()
+        .map(|((pid, module, function), group)| {
+            let ((file, line), _) = group
+                .line_samples
+                .into_iter()
+                .max_by_key(|(_, count)| *count)
+                .unwrap_or(((group.location.file, group.location.line), 0));
+            Row {
+                pid,
+                process: resolver.process_name(pid),
+                function,
+                module,
+                file,
+                line,
+                samples: group.samples,
+                total_percent: percent(group.samples, samples),
+                process_percent: percent(group.samples, process_samples[&pid]),
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| b.samples.cmp(&a.samples).then(a.function.cmp(&b.function)));
+
+    Report {
+        rows,
+        busy_percent: percent(samples - idle, samples),
+        samples,
+        seconds: window.seconds(),
+    }
+}
+
+/// One distinct way the program reached a function, innermost frame first.
+#[derive(Debug, PartialEq)]
+pub struct CallPath {
+    pub samples: u64,
+    pub frames: Vec<Location>,
+}
+
+/// The most common call stacks that ended in `row`'s function.
+pub fn call_paths(
+    window: &Window,
+    row: &Row,
+    resolver: &mut dyn Resolver,
+    limit: usize,
+) -> Vec<CallPath> {
+    const MAX_FRAMES: usize = 40;
+
+    let mut paths: HashMap<Vec<u64>, u64> = HashMap::new();
+    for (pid, frames, count) in window.stacks() {
+        if pid != row.pid {
+            continue;
+        }
+        let leaf = locate_leaf(pid, frames, resolver);
+        if leaf.module != row.module || leaf.function != row.function {
+            continue;
+        }
+        let user_frames: Vec<u64> = frames
+            .iter()
+            .copied()
+            .filter(|address| !is_kernel(*address))
+            .take(MAX_FRAMES)
+            .collect();
+        *paths.entry(user_frames).or_default() += count;
+    }
+
+    // Different addresses can resolve to the same functions and lines, so
+    // merge again after symbolizing.
+    let mut merged: HashMap<Vec<(String, String, u32)>, CallPath> = HashMap::new();
+    for (addresses, count) in paths {
+        let frames: Vec<Location> = addresses
+            .iter()
+            .map(|address| resolver.locate(row.pid, *address))
+            .collect();
+        let key = frames
+            .iter()
+            .map(|f| (f.function.clone(), f.file.clone().unwrap_or_default(), f.line))
+            .collect();
+        merged
+            .entry(key)
+            .or_insert(CallPath { samples: 0, frames })
+            .samples += count;
+    }
+
+    let mut paths: Vec<CallPath> = merged.into_values().collect();
+    paths.sort_by(|a, b| b.samples.cmp(&a.samples));
+    paths.truncate(limit);
+    paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Resolves 0x1000..0x1fff to `hot` and everything else to `other`.
+    struct FakeResolver;
+
+    impl Resolver for FakeResolver {
+        fn locate(&mut self, _pid: u32, address: u64) -> Location {
+            let (function, line) = if (0x1000..0x2000).contains(&address) {
+                ("hot", if address == 0x1010 { 12 } else { 10 })
+            } else {
+                ("other", 1)
+            };
+            Location {
+                function: function.to_string(),
+                module: "app.exe".to_string(),
+                file: Some("app.cpp".to_string()),
+                line,
+            }
+        }
+
+        fn process_name(&mut self, pid: u32) -> String {
+            if pid == 7 { "app.exe" } else { "other.exe" }.to_string()
+        }
+    }
+
+    fn stack(timestamp: u64, pid: u32, thread: u32, frames: &[u64]) -> StackWalk {
+        StackWalk {
+            timestamp,
+            process_id: pid,
+            thread_id: thread,
+            frames: frames.to_vec(),
+        }
+    }
+
+    fn sample(thread_id: u32) -> Sample {
+        Sample { thread_id }
+    }
+
+    #[test]
+    fn split_kernel_and_user_stacks_are_joined() {
+        let mut recorder = Recorder::default();
+        recorder.add_stack(stack(5, 7, 1, &[0xFFFF_F800_0000_1000]));
+        recorder.add_stack(stack(5, 7, 1, &[0x1000, 0x3000]));
+        recorder.add_stack(stack(6, 7, 1, &[0x1000]));
+
+        let tick = recorder.take_tick();
+        assert_eq!(
+            tick.stacks.get(&(7, vec![0xFFFF_F800_0000_1000, 0x1000, 0x3000])),
+            Some(&1)
+        );
+        assert_eq!(tick.stacks.get(&(7, vec![0x1000])), Some(&1));
+        assert_eq!(tick.stacks.len(), 2);
+    }
+
+    #[test]
+    fn idle_is_counted_but_not_shown() {
+        let mut recorder = Recorder::default();
+        recorder.add_sample(sample(0));
+        recorder.add_sample(sample(42));
+        recorder.add_stack(stack(1, 0, 0, &[0xFFFF_F800_0000_1000]));
+
+        let tick = recorder.take_tick();
+        assert_eq!(tick.samples, 2);
+        assert_eq!(tick.idle_samples, 1);
+        assert!(tick.stacks.is_empty());
+    }
+
+    fn sample_window() -> Window {
+        let mut recorder = Recorder::default();
+        for _ in 0..8 {
+            recorder.add_sample(sample(1));
+        }
+        for _ in 0..2 {
+            recorder.add_sample(sample(0));
+        }
+        recorder.add_stack(stack(1, 7, 1, &[0x1000, 0x3000]));
+        recorder.add_stack(stack(2, 7, 1, &[0x1010, 0x3000]));
+        recorder.add_stack(stack(3, 7, 1, &[0x1010, 0x3000]));
+        recorder.add_stack(stack(4, 7, 1, &[0x3000]));
+        recorder.add_stack(stack(5, 9, 2, &[0x3000]));
+        recorder.add_stack(stack(6, 7, 1, &[0xFFFF_F800_0000_1000]));
+
+        let mut window = Window::new(5);
+        window.push(recorder.take_tick());
+        window
+    }
+
+    #[test]
+    fn report_groups_by_function_and_picks_the_hot_line() {
+        let window = sample_window();
+        let report = build_report(&window, &Filter::default(), &mut FakeResolver);
+
+        assert_eq!(report.samples, 10);
+        assert_eq!(report.busy_percent, 80.0);
+
+        let top = &report.rows[0];
+        assert_eq!(top.function, "hot");
+        assert_eq!(top.samples, 3);
+        assert_eq!(top.line, 12);
+        assert_eq!(top.total_percent, 30.0);
+        assert_eq!(top.process_percent, 60.0);
+    }
+
+    #[test]
+    fn kernel_only_samples_get_their_own_row() {
+        let window = sample_window();
+        let report = build_report(&window, &Filter::default(), &mut FakeResolver);
+
+        assert!(report
+            .rows
+            .iter()
+            .any(|row| row.function == KERNEL_FUNCTION && row.pid == 7));
+    }
+
+    #[test]
+    fn filter_by_name_ignores_case_and_exe() {
+        let window = sample_window();
+        let filter = Filter {
+            pid: None,
+            name: Some("APP".to_string()),
+        };
+        let report = build_report(&window, &filter, &mut FakeResolver);
+
+        assert!(report.rows.iter().all(|row| row.pid == 7));
+        assert_eq!(report.rows.len(), 3);
+    }
+
+    #[test]
+    fn call_paths_merge_same_lines() {
+        let window = sample_window();
+        let report = build_report(&window, &Filter::default(), &mut FakeResolver);
+        let paths = call_paths(&window, &report.rows[0], &mut FakeResolver, 5);
+
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths[0].samples, 2);
+        assert_eq!(paths[0].frames[0].line, 12);
+        assert_eq!(paths[0].frames[1].function, "other");
+    }
+
+    #[test]
+    fn window_drops_old_ticks() {
+        let mut window = Window::new(2);
+        for _ in 0..3 {
+            let mut tick = Tick::default();
+            tick.samples = 1;
+            window.push(tick);
+        }
+        assert_eq!(window.seconds(), 2);
+    }
+}
