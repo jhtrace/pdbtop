@@ -77,6 +77,14 @@ pub trait System: Resolver {
     fn sampling_note(&mut self) -> Option<String> {
         None
     }
+    /// Saves what was recorded to a file. Returns the seconds saved.
+    fn save(&mut self, _path: &std::path::Path) -> Result<usize, String> {
+        Err("This view cannot be saved.".to_string())
+    }
+    /// For a saved recording: how many seconds to play at once on start.
+    fn replay_seconds(&self) -> usize {
+        0
+    }
 }
 
 pub struct Options {

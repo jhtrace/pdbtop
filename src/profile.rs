@@ -321,7 +321,7 @@ impl Window {
 
 /// Where an address points: function, module and, if the PDB has it,
 /// the source line.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Location {
     pub function: String,
     pub module: String,

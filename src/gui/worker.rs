@@ -43,6 +43,8 @@ pub struct Settings {
     pub source_maps: Vec<String>,
     pub period: Period,
     pub heap: bool,
+    /// The file name, when showing a saved recording.
+    pub opened: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -77,6 +79,8 @@ pub enum Command {
     Pause(bool),
     /// Start or stop measuring without showing anything until the end.
     Record(bool),
+    /// Save what was recorded to this file.
+    Save(PathBuf),
 }
 
 #[derive(Clone)]
@@ -156,6 +160,10 @@ pub struct Model {
     pub recording: Option<usize>,
     /// The numbers shown are a finished measurement.
     pub recorded: bool,
+    /// The file name, when showing a saved recording.
+    pub opened: Option<String>,
+    /// How the last save went.
+    pub save_message: Option<String>,
     pub view: View,
 
     pub busy_percent: f64,
@@ -386,6 +394,10 @@ impl Worker {
         };
         self.state.started = true;
         self.pick_first_process(system.as_mut());
+        let replay = system.replay_seconds();
+        if replay > 0 {
+            self.play(replay, system.as_mut());
+        }
         self.refresh(system.as_mut());
 
         loop {
@@ -402,23 +414,45 @@ impl Worker {
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
-            let tick = system.take_tick();
-            let waits = system.take_waits();
-            if !self.state.paused {
-                self.record_history(&tick, system.as_mut());
-                self.window.push(tick);
-                if let Some(waits) = waits {
-                    if self.stale_waits > 0 {
-                        self.stale_waits -= 1;
-                    } else {
-                        // Waits come out about two seconds after they end.
-                        let second = self.window.next_second().saturating_sub(1 + WAITS_DELAY);
-                        self.wait_window.push(second, waits);
-                    }
-                }
+            if self.step(system.as_mut()) {
                 self.update(system.as_mut());
             }
         }
+    }
+
+    /// Takes one second of samples and waits. False when paused.
+    fn step(&mut self, system: &mut dyn System) -> bool {
+        let tick = system.take_tick();
+        let waits = system.take_waits();
+        if self.state.paused {
+            return false;
+        }
+        self.record_history(&tick, system);
+        self.window.push(tick);
+        if let Some(waits) = waits {
+            if self.stale_waits > 0 {
+                self.stale_waits -= 1;
+            } else {
+                // Waits come out about two seconds after they end.
+                let second = self.window.next_second().saturating_sub(1 + WAITS_DELAY);
+                self.wait_window.push(second, waits);
+            }
+        }
+        true
+    }
+
+    /// Plays a saved recording all at once, then holds it like a
+    /// recording that just stopped.
+    fn play(&mut self, seconds: usize, system: &mut dyn System) {
+        self.state.opened = self.settings.opened.clone();
+        if self.state.selected.is_some() && system.start_waits(&[]).is_ok() {
+            self.apply(Command::TrackWaits(true), system);
+        }
+        for _ in 0..seconds {
+            self.step(system);
+        }
+        self.state.paused = true;
+        self.state.recorded = true;
     }
 
     /// Applies `--pid`/`--name` from the command line, and `--heap`.
@@ -533,6 +567,12 @@ impl Worker {
                 }
             }
             Command::Record(on) => self.record(on, system),
+            Command::Save(path) => {
+                state.save_message = Some(match system.save(&path) {
+                    Ok(seconds) => format!("Saved {seconds} s to {}", path.display()),
+                    Err(error) => format!("Could not save: {error}"),
+                });
+            }
             Command::Pause(paused) => {
                 if state.paused && !paused {
                     self.stale_waits = WAITS_DELAY + 1;
