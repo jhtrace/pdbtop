@@ -41,7 +41,9 @@ impl Unwinding {
         let Some(process) = self.processes.get(&pid) else {
             return vec![regs.ip];
         };
-        let cache = self.cache.get_or_insert_with(|| Box::new(CacheX86_64::new()));
+        let cache = self
+            .cache
+            .get_or_insert_with(|| Box::new(CacheX86_64::new()));
 
         let mut read_stack = |address: u64| -> Result<u64, ()> {
             let offset = address.checked_sub(regs.sp).ok_or(())? as usize;

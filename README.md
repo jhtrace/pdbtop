@@ -170,9 +170,23 @@ on Ctrl+C and when the console window is closed.
 
 ## Limits
 
-- x64 Windows 10 or later.
+- x64 Windows 10 or later, or x64 Linux (CPU view only).
 - Native code only. .NET and other JIT code show as raw addresses.
 - A process that exits before pdbtop has seen it may show raw addresses.
+
+## Linux
+
+pdbtop also runs on Linux (x64), for the CPU view: the window, the
+terminal view and the text report. It samples with `perf_event_open` and
+reads function names and lines from the DWARF debug info in your binaries
+(build with `-g`). Heap and wait recording are Windows only for now.
+
+Sampling needs more rights than a normal user has. Run it with `sudo`, or
+allow it once:
+
+```
+sudo setcap cap_perfmon,cap_sys_ptrace+ep ./pdbtop
+```
 
 ## Building
 

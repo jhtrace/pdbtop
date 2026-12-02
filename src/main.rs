@@ -18,10 +18,10 @@ mod ui;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod waits;
 // Only the Windows symbol code reads unwind data.
-#[cfg_attr(not(windows), allow(dead_code))]
-mod unwind;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod unwind;
 #[cfg(windows)]
 mod windows;
 
@@ -96,6 +96,13 @@ struct Args {
 fn main() -> ExitCode {
     #[cfg(windows)]
     windows::use_parent_console();
+    // Quit quietly when the reader of a piped report goes away (`| head`)
+    // instead of panicking on the failed write.
+    #[cfg(target_os = "linux")]
+    // SAFETY: setting a signal back to its default action at startup.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let args = Args::parse();
     match run(args) {
         Ok(()) => ExitCode::SUCCESS,

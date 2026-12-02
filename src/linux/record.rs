@@ -128,7 +128,16 @@ mod tests {
         body.extend_from_slice(&42u32.to_ne_bytes());
         body.extend_from_slice(&43u32.to_ne_bytes());
         push(&mut body, &[1000]);
-        push(&mut body, &[4, CONTEXT_KERNEL, 0xffff_ffff_8100_0000, CONTEXT_USER, 0x401000]);
+        push(
+            &mut body,
+            &[
+                4,
+                CONTEXT_KERNEL,
+                0xffff_ffff_8100_0000,
+                CONTEXT_USER,
+                0x401000,
+            ],
+        );
         push(&mut body, &[ABI_64, 0x7ff0, 0x7fe0, 0x401000]);
         push(&mut body, &[16]);
         body.extend_from_slice(&[7u8; 16]);

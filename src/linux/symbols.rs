@@ -89,7 +89,10 @@ impl Symbols {
                 .as_ref()
                 .and_then(|f| f.demangle().ok().map(|name| name.into_owned()));
             let (file, line) = match frame.location {
-                Some(location) => (location.file.map(str::to_string), location.line.unwrap_or(0)),
+                Some(location) => (
+                    location.file.map(str::to_string),
+                    location.line.unwrap_or(0),
+                ),
                 None => (None, 0),
             };
             if let Some(function) = function {

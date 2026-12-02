@@ -8,7 +8,7 @@
 //
 // Build with symbols:
 //   Windows:  cl /nologo /O2 /Zi /EHsc busy.cpp /link /DEBUG
-//   Linux:    g++ -O2 -g -o busy busy.cpp
+//   Linux:    g++ -O2 -g -pthread -o busy busy.cpp
 
 #include <chrono>
 #include <cstdio>
@@ -19,7 +19,7 @@
 #include <vector>
 
 #ifdef _MSC_VER
-#define NOINLINE NOINLINE
+#define NOINLINE __declspec(noinline)
 #else
 #define NOINLINE __attribute__((noinline))
 #endif
@@ -62,7 +62,7 @@ NOINLINE void churn()
 // wait_for_lock spends most of its time blocked behind it.
 static std::mutex g_lock;
 
-__declspec(noinline) void hold_lock()
+NOINLINE void hold_lock()
 {
     {
         std::lock_guard<std::mutex> guard(g_lock);
@@ -73,7 +73,7 @@ __declspec(noinline) void hold_lock()
     g_sink = g_sink + 1;
 }
 
-__declspec(noinline) void wait_for_lock()
+NOINLINE void wait_for_lock()
 {
     std::lock_guard<std::mutex> guard(g_lock);
     g_sink = g_sink + 1;
