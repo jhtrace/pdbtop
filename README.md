@@ -57,6 +57,12 @@ table, call stacks and waits then cover only those seconds, so a spike can
 be picked apart after it is over. The last ten minutes are kept for this.
 `All` goes back to everything.
 
+`Record` measures without showing anything: the window only shows the
+time so far and a Stop button, and pdbtop does nothing but collect
+samples, so it disturbs the program as little as it can. After Stop, the
+numbers stay frozen on what was measured, with every view and the charts
+to pick stretches from. `Resume` goes back to the live view.
+
 PDB and source folders can be added in the window, or given with
 `--symbols` and `--source` (see [Symbols](#symbols)).
 

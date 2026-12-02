@@ -103,6 +103,13 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let model = self.model.lock().unwrap_or_else(|p| p.into_inner()).clone();
 
+        if let Some(start) = model.recording {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(EDITOR))
+                .show(ui, |ui| self.recording_screen(ui, &model, start));
+            return;
+        }
+
         if ui.input(|i| i.key_pressed(egui::Key::Space)) && !ui.ctx().egui_wants_keyboard_input() {
             self.send(Command::Pause(!model.paused));
         }
@@ -549,6 +556,16 @@ impl App {
             ui,
             bar,
             &mut right,
+            "Record",
+            false,
+            "Measure without showing anything, then look at the results",
+        ) {
+            self.send(Command::Record(true));
+        }
+        if bar_action(
+            ui,
+            bar,
+            &mut right,
             "Reset",
             false,
             "Forget what was counted and start again from now",
@@ -569,6 +586,42 @@ impl App {
                 self.send(Command::SetPeriod(period));
             }
         }
+    }
+
+    /// All the window shows while measuring only: the time so far and a
+    /// way to stop. Nothing else is drawn, so pdbtop stays out of the way
+    /// of what it measures.
+    fn recording_screen(&self, ui: &mut Ui, model: &Model, start: usize) {
+        ui.add_space(ui.available_height() / 3.0);
+        ui.vertical_centered(|ui| {
+            let (dot, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+            ui.painter()
+                .circle_filled(dot.center(), 7.0, Color32::from_rgb(0xe5, 0x48, 0x4d));
+            ui.add_space(6.0);
+            let what = match &model.selected_name {
+                Some(name) => format!("Recording {name}"),
+                None => "Recording all processes".to_string(),
+            };
+            ui.label(RichText::new(what).size(18.0).color(TEXT_BRIGHT));
+            ui.label(
+                RichText::new(clock(model.history_end.saturating_sub(start)))
+                    .size(28.0)
+                    .color(TEXT_BRIGHT),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Only collecting samples. Tables, charts and names are worked out \
+                     when you stop.",
+                )
+                .color(TEXT_DIM),
+            );
+            ui.add_space(14.0);
+            let stop = egui::Button::new(RichText::new("Stop").color(TEXT_BRIGHT)).fill(ACCENT);
+            if ui.add(stop).clicked() {
+                self.send(Command::Record(false));
+            }
+        });
     }
 
     fn cpu_table(&mut self, ui: &mut Ui, model: &Model) {
@@ -1676,6 +1729,7 @@ fn status_bar(ui: &mut Ui, model: &Model) {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(10.0);
             ui.label(white(match model.period {
+                Period::All if model.recorded => format!("recorded  {}", clock(model.seconds)),
                 Period::All => format!("everything since start  {}", clock(model.seconds)),
                 Period::Last(seconds) => format!("last {seconds} s"),
                 Period::Range(from, to) => {

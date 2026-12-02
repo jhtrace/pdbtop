@@ -75,6 +75,8 @@ pub enum Command {
     TrackHeap(bool),
     TrackWaits(bool),
     Pause(bool),
+    /// Start or stop measuring without showing anything until the end.
+    Record(bool),
 }
 
 #[derive(Clone)]
@@ -136,6 +138,10 @@ pub struct Model {
     pub started: bool,
     pub error: Option<String>,
     pub paused: bool,
+    /// While measuring without showing anything: the second it started.
+    pub recording: Option<usize>,
+    /// The numbers shown are a finished measurement.
+    pub recorded: bool,
     pub view: View,
 
     pub busy_percent: f64,
@@ -271,7 +277,7 @@ impl Worker {
                 match commands.recv_timeout(wait) {
                     Ok(command) => {
                         self.apply(command, system.as_mut());
-                        self.refresh(system.as_mut());
+                        self.update(system.as_mut());
                     }
                     Err(RecvTimeoutError::Timeout) => break,
                     // The window closed.
@@ -292,7 +298,7 @@ impl Worker {
                         self.wait_window.push(second, waits);
                     }
                 }
-                self.refresh(system.as_mut());
+                self.update(system.as_mut());
             }
         }
     }
@@ -314,6 +320,10 @@ impl Worker {
     }
 
     fn apply(&mut self, command: Command, system: &mut dyn System) {
+        if let Command::Record(on) = command {
+            self.record(on, system);
+            return;
+        }
         let state = &mut self.state;
         match command {
             Command::SelectProcess(pid) => {
@@ -363,6 +373,7 @@ impl Worker {
                 state.period = period;
             }
             Command::Reset => {
+                state.recorded = false;
                 // Samples taken before the click still sit in the recorder.
                 system.take_tick();
                 self.window.reset();
@@ -388,12 +399,41 @@ impl Worker {
                     }
                 }
             }
+            Command::Record(_) => {}
             Command::Pause(paused) => {
                 if state.paused && !paused {
                     self.stale_waits = WAITS_DELAY + 1;
                 }
                 state.paused = paused;
+                state.recorded &= paused;
             }
+        }
+    }
+
+    /// Measuring only: counting starts again from now and nothing is
+    /// worked out or shown until it stops. Then the numbers stay frozen on
+    /// what was measured, to be looked at in peace.
+    fn record(&mut self, on: bool, system: &mut dyn System) {
+        if on {
+            self.apply(Command::Reset, system);
+            self.apply(Command::SetPeriod(Period::All), system);
+            self.apply(Command::Pause(false), system);
+            self.state.row = None;
+            self.state.frame = None;
+            self.state.recording = Some(self.window.next_second());
+        } else if self.state.recording.take().is_some() {
+            self.state.paused = true;
+            self.state.recorded = true;
+        }
+    }
+
+    /// Works out what the window shows, except while measuring only.
+    fn update(&mut self, system: &mut dyn System) {
+        if self.state.recording.is_some() {
+            self.state.history_end = self.window.next_second();
+            self.publish();
+        } else {
+            self.refresh(system);
         }
     }
 
