@@ -13,8 +13,9 @@ use windows_sys::Win32::System::Diagnostics::Etw::{
     CLASSIC_EVENT_ID, CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW,
     EVENT_HEADER_FLAG_64_BIT_HEADER, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW,
     EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, OpenTraceW,
-    PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, ProcessTrace, StartTraceW,
-    TraceSetInformation, TraceStackTracingInfo, WNODE_FLAG_TRACED_GUID,
+    PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_RAW_TIMESTAMP,
+    PROCESS_TRACE_MODE_REAL_TIME, ProcessTrace, StartTraceW, TraceSetInformation,
+    TraceStackTracingInfo, WNODE_FLAG_TRACED_GUID,
 };
 use windows_sys::core::GUID;
 
@@ -145,8 +146,11 @@ fn read_events(name: &str, callback: Callback) {
     // SAFETY: plain C struct; all zeroes is a valid starting point.
     let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { mem::zeroed() };
     logfile.LoggerName = wide_name.as_mut_ptr();
-    logfile.Anonymous1.ProcessTraceMode =
-        PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+    // Raw timestamps keep the header time in the same unit as the time
+    // inside StackWalk events, which is how a stack finds its event.
+    logfile.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME
+        | PROCESS_TRACE_MODE_EVENT_RECORD
+        | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
     logfile.Anonymous2.EventRecordCallback = Some(callback);
 
     // SAFETY: `logfile` and `wide_name` live until ProcessTrace returns.
