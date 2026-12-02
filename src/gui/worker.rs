@@ -295,9 +295,16 @@ impl Worker {
             Command::Reset => {
                 // Samples taken before the click still sit in the recorder.
                 system.take_tick();
-                system.take_waits();
                 self.window.reset();
                 self.wait_window.reset();
+                // The wait recorder holds a few seconds of events back to
+                // sort them; starting it again drops those too.
+                if let Some(pid) = state.wait_pid
+                    && let Err(error) = system.start_waits(&[pid])
+                {
+                    state.wait_pid = None;
+                    state.wait_error = Some(error);
+                }
             }
             Command::TrackWaits(on) => {
                 state.wait_error = None;

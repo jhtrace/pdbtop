@@ -507,6 +507,7 @@ pub fn build_wait_report(
     struct Group {
         row: WaitRow,
         line_time: HashMap<(Option<String>, u32), u64>,
+        kind_time: HashMap<&'static str, u64>,
     }
     let mut groups: HashMap<(u32, String, String), Group> = HashMap::new();
     for ((pid, frames), stats) in by_stack {
@@ -526,11 +527,13 @@ pub fn build_wait_report(
                     address,
                     file: None,
                     line: 0,
-                    kind: wait_kind(&inner),
+                    kind: "",
                     stats: WaitStats::default(),
                 },
                 line_time: HashMap::new(),
+                kind_time: HashMap::new(),
             });
+        *group.kind_time.entry(wait_kind(&inner)).or_default() += stats.total;
         group.row.stats.merge(&stats);
         *group
             .line_time
@@ -541,9 +544,22 @@ pub fn build_wait_report(
     let mut rows: Vec<WaitRow> = groups
         .into_values()
         .map(|mut group| {
-            if let Some(((file, line), _)) = group.line_time.into_iter().max_by_key(|(_, t)| *t) {
+            // The line and the kind of wait with the most waiting time.
+            // Ties go to the smaller value, so refreshes agree.
+            if let Some(((file, line), _)) = group
+                .line_time
+                .into_iter()
+                .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
+            {
                 group.row.file = file;
                 group.row.line = line;
+            }
+            if let Some((kind, _)) = group
+                .kind_time
+                .into_iter()
+                .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(a.0)))
+            {
+                group.row.kind = kind;
             }
             group.row
         })
