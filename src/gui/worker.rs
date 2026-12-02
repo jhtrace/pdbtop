@@ -215,7 +215,9 @@ pub struct Model {
     pub symbol_folders: Vec<PathBuf>,
     pub source_folders: Vec<PathBuf>,
     /// Matching files in each folder above; None when it is not a folder.
-    pub folder_files: HashMap<PathBuf, Option<usize>>,
+    /// Two maps, since one folder can be in both lists.
+    pub symbol_files: HashMap<PathBuf, Option<usize>>,
+    pub source_files: HashMap<PathBuf, Option<usize>>,
     pub symbol_status: SymbolStatus,
     /// Why the folder lists could not be saved for the next run.
     pub save_error: Option<String>,
@@ -847,15 +849,13 @@ fn process_rows(window: &Window, system: &mut dyn System) -> Vec<ProcessRow> {
 impl Worker {
     fn count_folder_files(&mut self) {
         let state = &mut self.state;
-        state.folder_files.clear();
-        for folder in &state.symbol_folders {
-            let count = folders::count_files(folder, folders::is_symbol_file);
-            state.folder_files.insert(folder.clone(), count);
-        }
-        for folder in &state.source_folders {
-            let count = folders::count_files(folder, folders::is_source_file);
-            state.folder_files.insert(folder.clone(), count);
-        }
+        let count = |list: &[PathBuf], wanted| {
+            list.iter()
+                .map(|folder| (folder.clone(), folders::count_files(folder, wanted)))
+                .collect()
+        };
+        state.symbol_files = count(&state.symbol_folders, folders::is_symbol_file);
+        state.source_files = count(&state.source_folders, folders::is_source_file);
     }
 
     /// Remembers the folder lists for the next start.

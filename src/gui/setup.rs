@@ -134,7 +134,11 @@ impl App {
             for (index, folder) in list.iter().enumerate() {
                 ui.horizontal(|ui| {
                     paint_folder_icon(ui);
-                    let files = model.folder_files.get(folder).copied().flatten();
+                    let files = match kind {
+                        Kind::Symbols => &model.symbol_files,
+                        Kind::Sources => &model.source_files,
+                    };
+                    let files = files.get(folder).copied().flatten();
                     let (status, color) = match (files, kind) {
                         (None, _) => ("folder not found".to_string(), WARNING),
                         (Some(0), Kind::Symbols) if cfg!(windows) => {
@@ -195,7 +199,11 @@ impl App {
             Change::Remove(index) => {
                 list.remove(index);
             }
-            Change::Add(path) => match folders::existing_folder("folder", &path) {
+            // Saved for the next start, so a relative path is made
+            // absolute while it still means what the user meant.
+            Change::Add(path) => match folders::existing_folder("folder", &path)
+                .and_then(|folder| std::path::absolute(folder).map_err(|e| e.to_string()))
+            {
                 Ok(folder) if !list.contains(&folder) => list.push(folder),
                 Ok(_) => return,
                 Err(_) => {

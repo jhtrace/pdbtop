@@ -76,6 +76,11 @@ fn format(folders: &Folders) -> String {
     let lines = [("symbols", &folders.symbols), ("source", &folders.sources)];
     for (kind, list) in lines {
         for path in list.iter().take(MAX_FOLDERS) {
+            // A relative path (from the command line) would mean
+            // something else when started from another folder.
+            let Ok(path) = std::path::absolute(path) else {
+                continue;
+            };
             // A path with a line break would split into two entries.
             let path = path.display().to_string();
             if !path.contains(['\n', '\r']) {
