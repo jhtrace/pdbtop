@@ -12,8 +12,8 @@ use ratatui::{DefaultTerminal, Frame};
 
 use crate::memory::{HeapRow, HeapSnapshot, build_heap_report, heap_call_paths};
 use crate::profile::{
-    CallPath, Filter, KERNEL_FUNCTION, Location, Report, Resolver, Row, Tick, Window, build_report,
-    call_paths,
+    CallPath, Filter, KERNEL_FUNCTION, Location, Period, Report, Resolver, Row, Tick, Window,
+    build_report, call_paths,
 };
 use crate::source::{self, SourceMap};
 
@@ -41,7 +41,7 @@ pub trait System: Resolver {
 
 pub struct Options {
     pub filter: Filter,
-    pub window_seconds: usize,
+    pub period: Period,
     pub source_map: SourceMap,
 }
 
@@ -54,7 +54,7 @@ const SOURCE_CONTEXT: u32 = 6;
 // ---------------------------------------------------------------------------
 
 pub fn print_report(system: &mut dyn System, options: &Options, seconds: u64, top: usize) {
-    let mut window = Window::new(seconds as usize);
+    let mut window = Window::new(Period::All);
     for _ in 0..seconds {
         std::thread::sleep(REFRESH);
         window.push(system.take_tick());
@@ -257,7 +257,7 @@ fn live_loop(
         } else {
             View::Cpu
         },
-        window: Window::new(options.window_seconds),
+        window: Window::new(options.period),
         report: Report {
             rows: Vec::new(),
             busy_percent: 0.0,

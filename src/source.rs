@@ -111,7 +111,7 @@ pub fn read_around(path: &str, line: u32, context: u32) -> Result<Vec<SourceLine
         return Err(format!("{path} is not a source file pdbtop can show"));
     }
     let bytes = fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
-    let text = String::from_utf8_lossy(&bytes);
+    let text = decode(&bytes);
 
     let first = line.saturating_sub(context).max(1);
     let last = line.saturating_add(context);
@@ -127,8 +127,35 @@ pub fn read_around(path: &str, line: u32, context: u32) -> Result<Vec<SourceLine
         .collect())
 }
 
+/// Source files are UTF-8, UTF-16 with a BOM (both found by the BOM), or
+/// in an older Korean code page (CP949), which Visual Studio still uses
+/// for files saved on a Korean Windows.
+fn decode(bytes: &[u8]) -> String {
+    let (text, _, had_errors) = encoding_rs::UTF_8.decode(bytes);
+    if !had_errors {
+        return text.into_owned();
+    }
+    let (text, _, had_errors) = encoding_rs::EUC_KR.decode(bytes);
+    if !had_errors {
+        return text.into_owned();
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decodes_utf8_utf16_and_korean_code_page() {
+        assert_eq!(super::decode("// 한글 주석".as_bytes()), "// 한글 주석");
+        let cp949 = encoding_rs::EUC_KR.encode("// 한글 주석").0;
+        assert_eq!(super::decode(&cp949), "// 한글 주석");
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in "// 한글".encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(super::decode(&utf16), "// 한글");
+    }
+
     use super::*;
 
     #[test]

@@ -14,7 +14,7 @@ use eframe::egui::{
 };
 
 use crate::folders;
-use crate::profile::Location;
+use crate::profile::{Location, Period};
 use theme::*;
 use worker::{Command, Model, RowKey, View, megabytes};
 
@@ -495,18 +495,43 @@ impl App {
             x = rect.right();
         }
 
-        // Pause on the right of the tab bar, like editor actions.
-        let label = if model.paused { "Resume" } else { "Pause" };
-        let rect = Rect::from_min_size(
-            Pos2::new(bar.right() - 100.0, bar.top() + 6.0),
-            vec2(90.0, 23.0),
-        );
-        let button = ui.put(
-            rect,
-            egui::Button::new(RichText::new(label).color(TEXT)).frame(false),
-        );
-        if button.on_hover_text("Freeze the numbers (Space)").clicked() {
+        // Editor-style actions on the right of the tab bar, right to left:
+        // pause, reset, and how much time the table covers.
+        let mut right = bar.right() - 8.0;
+        let pause = if model.paused { "Resume" } else { "Pause" };
+        if bar_action(
+            ui,
+            bar,
+            &mut right,
+            pause,
+            model.paused,
+            "Freeze the numbers (Space)",
+        ) {
             self.send(Command::Pause(!model.paused));
+        }
+        if bar_action(
+            ui,
+            bar,
+            &mut right,
+            "Reset",
+            false,
+            "Forget what was counted and start again from now",
+        ) {
+            self.send(Command::Reset);
+        }
+        right -= 12.0;
+        for (period, label, tip) in [
+            (Period::Last(5), "5 s", "Only the last 5 seconds"),
+            (Period::Last(60), "1 min", "Only the last minute"),
+            (
+                Period::All,
+                "All",
+                "Everything since the start or the last reset",
+            ),
+        ] {
+            if bar_action(ui, bar, &mut right, label, model.period == period, tip) {
+                self.send(Command::SetPeriod(period));
+            }
         }
     }
 
@@ -1295,9 +1320,49 @@ fn status_bar(ui: &mut Ui, model: &Model) {
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(10.0);
-            ui.label(white(format!("{} s window", model.window_seconds)));
+            ui.label(white(match model.period {
+                Period::All => format!("everything since start  {}", clock(model.seconds)),
+                Period::Last(seconds) => format!("last {seconds} s"),
+            }));
         });
     });
+}
+
+/// A button in the tab bar, placed left of `right`, which moves past it.
+fn bar_action(
+    ui: &mut Ui,
+    bar: Rect,
+    right: &mut f32,
+    label: &str,
+    active: bool,
+    tip: &str,
+) -> bool {
+    let width = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(13.0), TEXT)
+        .size()
+        .x
+        + 20.0;
+    *right -= width;
+    let rect = Rect::from_min_size(Pos2::new(*right, bar.top() + 6.0), vec2(width, 23.0));
+    *right -= 4.0;
+    let color = if active { TEXT_BRIGHT } else { TEXT_DIM };
+    let button = egui::Button::new(RichText::new(label).color(color));
+    let button = if active {
+        button.fill(SELECTED)
+    } else {
+        button.frame(false)
+    };
+    ui.put(rect, button).on_hover_text(tip).clicked()
+}
+
+/// "42 s", "3 min 05 s", "1 h 02 min".
+fn clock(seconds: usize) -> String {
+    match seconds {
+        0..60 => format!("{seconds} s"),
+        60..3600 => format!("{} min {:02} s", seconds / 60, seconds % 60),
+        _ => format!("{} h {:02} min", seconds / 3600, seconds % 3600 / 60),
+    }
 }
 
 fn start_screen(ui: &mut Ui, model: &Model) {

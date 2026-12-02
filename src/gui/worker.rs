@@ -16,7 +16,7 @@ use eframe::egui;
 use crate::folders;
 use crate::memory::{HeapRow, build_heap_report, heap_call_paths};
 use crate::profile::{
-    CallPath, Filter, Location, Row, StackFrame, Window, build_report, call_paths,
+    CallPath, Filter, Location, Period, Row, StackFrame, Window, build_report, call_paths,
 };
 use crate::source::{self, SourceLine, SourceMap};
 use crate::ui::System;
@@ -37,7 +37,7 @@ pub struct Settings {
     pub symbol_folders: Vec<PathBuf>,
     pub source_folders: Vec<PathBuf>,
     pub source_maps: Vec<String>,
-    pub window_seconds: usize,
+    pub period: Period,
     pub heap: bool,
 }
 
@@ -61,6 +61,9 @@ pub enum Command {
     SelectRow(Option<RowKey>),
     ShowFrame(Location),
     SetView(View),
+    SetPeriod(Period),
+    /// Start counting again from now.
+    Reset,
     SetSymbolFolders(Vec<PathBuf>),
     SetSourceFolders(Vec<PathBuf>),
     TrackHeap(bool),
@@ -95,7 +98,9 @@ pub struct Model {
     pub view: View,
 
     pub busy_percent: f64,
-    pub window_seconds: usize,
+    pub period: Period,
+    /// Seconds the table covers.
+    pub seconds: usize,
     /// Whole machine CPU %, oldest first, one point a second.
     pub busy_history: VecDeque<f32>,
     /// CPU % of the selected process.
@@ -138,11 +143,11 @@ pub fn spawn(
         let mut worker = Worker {
             model,
             ctx,
-            window: Window::new(settings.window_seconds),
+            window: Window::new(settings.period),
             source_map: SourceMap::new(&settings.source_maps, settings.source_folders.clone())
                 .unwrap_or_default(),
             state: Model {
-                window_seconds: settings.window_seconds,
+                period: settings.period,
                 symbol_folders: settings.symbol_folders.clone(),
                 source_folders: settings.source_folders.clone(),
                 view: if settings.heap { View::Heap } else { View::Cpu },
@@ -263,6 +268,11 @@ impl Worker {
                     }
                 }
             }
+            Command::SetPeriod(period) => {
+                self.window.set_period(period);
+                state.period = period;
+            }
+            Command::Reset => self.window.reset(),
             Command::Pause(paused) => state.paused = paused,
         }
     }
@@ -300,6 +310,7 @@ impl Worker {
 
         let report = build_report(&self.window, &filter, system);
         self.state.busy_percent = report.busy_percent;
+        self.state.seconds = report.seconds;
         self.state.cpu_rows = report.rows;
         self.state.processes = process_rows(&self.window, system);
         self.state.selected_name = self.state.selected.map(|pid| system.process_name(pid));

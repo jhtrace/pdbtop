@@ -21,7 +21,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
-use profile::Filter;
+use profile::{Filter, Period};
 use source::SourceMap;
 use ui::{Options, System};
 
@@ -52,9 +52,10 @@ struct Args {
     #[arg(long = "source-map", value_name = "FROM=TO")]
     source_map: Vec<String>,
 
-    /// How many seconds of samples the table covers.
-    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=60))]
-    window: u64,
+    /// Show only the last this many seconds instead of everything since
+    /// the start.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=60))]
+    window: Option<u64>,
 
     /// Sample for this many seconds, print a text report and exit.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]
@@ -99,7 +100,7 @@ fn run(args: Args) -> Result<(), String> {
             pid: args.pid,
             name: args.name.clone(),
         },
-        window_seconds: args.window as usize,
+        period: period(&args),
         source_map: SourceMap::new(
             &args.source_map,
             folder_args("--source", &args.source_folders)?,
@@ -122,7 +123,7 @@ fn run_window(args: &Args) -> Result<(), String> {
         symbol_folders: folder_args("--symbols", &args.symbol_paths)?,
         source_folders: folder_args("--source", &args.source_folders)?,
         source_maps: args.source_map.clone(),
-        window_seconds: args.window as usize,
+        period: period(args),
         heap: args.heap,
     };
     // Checked here so a bad value is reported before the window opens.
@@ -155,6 +156,13 @@ fn start_profiler(_symbol_folders: &[String]) -> Result<Box<dyn System>, String>
         "pdbtop samples with ETW, so it only runs on Windows. Try --demo to see the window."
             .to_string(),
     )
+}
+
+fn period(args: &Args) -> Period {
+    match args.window {
+        Some(seconds) => Period::Last(seconds as usize),
+        None => Period::All,
+    }
 }
 
 fn folder_args(option: &str, values: &[String]) -> Result<Vec<std::path::PathBuf>, String> {
