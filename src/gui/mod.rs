@@ -15,8 +15,9 @@ use eframe::egui::{
 
 use crate::folders;
 use crate::profile::{Location, Period};
+use crate::waits::duration_text;
 use theme::*;
-use worker::{Command, Model, RowKey, View, megabytes};
+use worker::{Command, Model, PathView, RowKey, View, megabytes};
 
 pub use worker::{Settings, Start};
 
@@ -164,7 +165,11 @@ impl Drop for App {
 impl App {
     fn activity_bar(&self, ui: &mut Ui, model: &Model) {
         ui.add_space(6.0);
-        for (view, tip) in [(View::Cpu, "CPU"), (View::Heap, "Heap memory")] {
+        for (view, tip) in [
+            (View::Cpu, "CPU"),
+            (View::Heap, "Heap memory"),
+            (View::Waits, "Waits and locks"),
+        ] {
             let (rect, response) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::click());
             let active = model.view == view;
             let color = if active || response.hovered() {
@@ -182,6 +187,7 @@ impl App {
             match view {
                 View::Cpu => paint_chip_icon(ui, rect.center(), color),
                 View::Heap => paint_memory_icon(ui, rect.center(), color),
+                View::Waits => paint_lock_icon(ui, rect.center(), color),
             }
             if response.on_hover_text(tip).clicked() {
                 self.send(Command::SetView(view));
@@ -460,6 +466,7 @@ impl App {
                 match model.view {
                     View::Cpu => self.cpu_table(ui, model),
                     View::Heap => self.heap_area(ui, model),
+                    View::Waits => self.waits_area(ui, model),
                 }
             });
     }
@@ -471,7 +478,11 @@ impl App {
             .hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, BORDER));
 
         let mut x = bar.left();
-        for (view, title) in [(View::Cpu, "CPU"), (View::Heap, "Heap memory")] {
+        for (view, title) in [
+            (View::Cpu, "CPU"),
+            (View::Heap, "Heap memory"),
+            (View::Waits, "Waits"),
+        ] {
             let galley =
                 ui.painter()
                     .layout_no_wrap(title.to_string(), FontId::proportional(13.0), TEXT);
@@ -487,7 +498,11 @@ impl App {
             if active {
                 painter.hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.5, ACCENT));
             }
-            let dot = if view == View::Cpu { CPU } else { HEAP };
+            let dot = match view {
+                View::Cpu => CPU,
+                View::Heap => HEAP,
+                View::Waits => WAIT,
+            };
             painter.circle_filled(Pos2::new(rect.left() + 14.0, rect.center().y), 3.5, dot);
             painter.text(
                 Pos2::new(rect.left() + 24.0, rect.center().y),
@@ -671,58 +686,160 @@ impl App {
         }
     }
 
-    fn heap_start_card(&self, ui: &mut Ui, model: &Model) {
-        ui.add_space(30.0);
-        ui.vertical_centered(|ui| {
-            egui::Frame::new()
-                .fill(SIDE)
-                .stroke(Stroke::new(1.0, BORDER))
-                .corner_radius(6)
-                .inner_margin(24)
-                .show(ui, |ui| {
-                    ui.set_max_width(520.0);
-                    ui.label(
-                        RichText::new("Which code holds heap memory?")
-                            .size(17.0)
-                            .color(TEXT_BRIGHT),
-                    );
-                    ui.add_space(8.0);
-                    ui.label(
-                        "pdbtop records every allocation of one process with its call stack and \
-                         shows the functions whose memory is still held.",
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(
-                            "Only memory allocated after you start is counted. The process runs \
-                             slower while recording.",
-                        )
-                        .color(TEXT_DIM),
-                    );
-                    ui.add_space(14.0);
-                    match (model.selected, &model.selected_name) {
-                        (Some(_), Some(name)) => {
-                            let button = egui::Button::new(
-                                RichText::new(format!("Start recording {name}")).color(TEXT_BRIGHT),
-                            )
-                            .fill(ACCENT);
-                            if ui.add(button).clicked() {
-                                self.send(Command::TrackHeap(true));
-                            }
-                        }
-                        _ => {
-                            ui.label(
-                                RichText::new("Pick a process on the left first.").color(WARNING),
-                            );
-                        }
-                    }
-                    if let Some(error) = &model.heap_error {
-                        ui.add_space(8.0);
-                        ui.label(RichText::new(error).color(WARNING));
-                    }
-                });
+    fn waits_area(&mut self, ui: &mut Ui, model: &Model) {
+        let Some(wait_pid) = model.wait_pid else {
+            self.waits_start_card(ui, model);
+            return;
+        };
+        let name = model
+            .processes
+            .iter()
+            .find(|p| p.pid == wait_pid)
+            .map_or("process", |p| p.name.as_str());
+        let total: u64 = model.wait_rows.iter().map(|r| r.stats.total).sum();
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(duration_text(total))
+                    .size(18.0)
+                    .color(WAIT)
+                    .strong(),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "spent waiting by the threads of {name} ({wait_pid})"
+                ))
+                .color(TEXT_DIM),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Stop recording").clicked() {
+                    self.send(Command::TrackWaits(false));
+                }
+            });
         });
+        ui.add_space(6.0);
+
+        let columns = [
+            Column::new("WAITED", 130.0, true),
+            Column::new("COUNT", 70.0, true),
+            Column::new("LONGEST", 90.0, true),
+            Column::new("KIND", 170.0, false),
+            Column::new("FUNCTION", 0.0, false),
+            Column::new("SOURCE", 230.0, false),
+            Column::new("MODULE", 150.0, false),
+        ];
+        let max = model
+            .wait_rows
+            .first()
+            .map_or(1.0, |row| row.stats.total.max(1) as f64);
+        let rows: Vec<TableRow> = model
+            .wait_rows
+            .iter()
+            .map(|row| TableRow {
+                key: RowKey {
+                    pid: row.pid,
+                    function: row.function.clone(),
+                    module: row.module.clone(),
+                },
+                bar: Some((row.stats.total as f64 / max, WAIT)),
+                cells: vec![
+                    duration_text(row.stats.total),
+                    row.stats.count.to_string(),
+                    duration_text(row.stats.longest),
+                    row.kind.to_string(),
+                    row.function.clone(),
+                    source_text(&row.file, row.line),
+                    row.module.clone(),
+                ],
+            })
+            .collect();
+        if rows.is_empty() {
+            empty_note(
+                ui,
+                "No waits yet. They show up a few seconds after they happen.",
+            );
+            return;
+        }
+        if let Some(key) = table(ui, "waits", &columns, &rows, model.row.as_ref()) {
+            self.send(Command::SelectRow(Some(key)));
+        }
     }
+
+    fn waits_start_card(&self, ui: &mut Ui, model: &Model) {
+        start_card(
+            ui,
+            model,
+            "Where do threads wait, and who holds them up?",
+            "pdbtop records every time a thread of one process stops to wait: on a lock, \
+             a condition variable, a sleep or the disk. Click a row to see the code that \
+             woke it, which for a lock is the code that held it.",
+            "Windows takes a call stack on every context switch while recording, which \
+             costs the whole machine a few percent of CPU.",
+            &model.wait_error,
+            || self.send(Command::TrackWaits(true)),
+        );
+    }
+
+    fn heap_start_card(&self, ui: &mut Ui, model: &Model) {
+        start_card(
+            ui,
+            model,
+            "Which code holds heap memory?",
+            "pdbtop records every allocation of one process with its call stack and \
+             shows the functions whose memory is still held.",
+            "Only memory allocated after you start is counted. The process runs \
+             slower while recording.",
+            &model.heap_error,
+            || self.send(Command::TrackHeap(true)),
+        );
+    }
+}
+
+/// The card shown before a recording starts: what it does, what it costs,
+/// and a start button.
+fn start_card(
+    ui: &mut Ui,
+    model: &Model,
+    title: &str,
+    what: &str,
+    cost: &str,
+    error: &Option<String>,
+    start: impl FnOnce(),
+) {
+    ui.add_space(30.0);
+    ui.vertical_centered(|ui| {
+        egui::Frame::new()
+            .fill(SIDE)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(6)
+            .inner_margin(24)
+            .show(ui, |ui| {
+                ui.set_max_width(520.0);
+                ui.label(RichText::new(title).size(17.0).color(TEXT_BRIGHT));
+                ui.add_space(8.0);
+                ui.label(what);
+                ui.add_space(4.0);
+                ui.label(RichText::new(cost).color(TEXT_DIM));
+                ui.add_space(14.0);
+                match (model.selected, &model.selected_name) {
+                    (Some(_), Some(name)) => {
+                        let button = egui::Button::new(
+                            RichText::new(format!("Start recording {name}")).color(TEXT_BRIGHT),
+                        )
+                        .fill(ACCENT);
+                        if ui.add(button).clicked() {
+                            start();
+                        }
+                    }
+                    _ => {
+                        ui.label(RichText::new("Pick a process on the left first.").color(WARNING));
+                    }
+                }
+                if let Some(error) = error {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(error).color(WARNING));
+                }
+            });
+    });
 }
 
 struct Column {
@@ -977,15 +1094,19 @@ impl App {
             .size_range(240.0..=900.0)
             .frame(egui::Frame::new().fill(EDITOR))
             .show(ui, |ui| {
-                let tabs = ["CALL STACKS", "STACK FRAME"];
+                let tabs = match model.view {
+                    View::Waits => ["WOKEN BY", "WAITING STACKS"],
+                    _ => ["CALL STACKS", "STACK FRAME"],
+                };
                 let active = usize::from(self.show_frame);
                 if let Some(tab) = panel_tabs(ui, &tabs, active, "") {
                     self.show_frame = tab == 1;
                 }
-                if self.show_frame {
-                    stack_frame_view(ui, model);
-                } else {
-                    self.call_stacks(ui, model);
+                match (model.view, self.show_frame) {
+                    (View::Waits, false) => self.call_stacks(ui, model, &model.wakers, "Woken by"),
+                    (View::Waits, true) => self.call_stacks(ui, model, &model.paths, "Path"),
+                    (_, false) => self.call_stacks(ui, model, &model.paths, "Path"),
+                    (_, true) => stack_frame_view(ui, model),
                 }
             });
         egui::CentralPanel::default()
@@ -1000,7 +1121,7 @@ impl App {
             });
     }
 
-    fn call_stacks(&mut self, ui: &mut Ui, model: &Model) {
+    fn call_stacks(&mut self, ui: &mut Ui, model: &Model, paths: &[PathView], label: &str) {
         if model.row.is_none() {
             empty_note(ui, "Click a row to see how the program got there.");
             return;
@@ -1009,11 +1130,11 @@ impl App {
             .id_salt("stacks")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for (index, path) in model.paths.iter().enumerate() {
+                for (index, path) in paths.iter().enumerate() {
                     ui.horizontal(|ui| {
                         ui.add_space(12.0);
                         ui.label(
-                            RichText::new(format!("Path {}", index + 1))
+                            RichText::new(format!("{label} {}", index + 1))
                                 .color(TEXT_BRIGHT)
                                 .strong(),
                         );
@@ -1452,6 +1573,21 @@ fn paint_chip_icon(ui: &Ui, center: Pos2, color: Color32) {
             painter.line_segment([center + from, center + to], Stroke::new(1.5, color));
         }
     }
+}
+
+fn paint_lock_icon(ui: &Ui, center: Pos2, color: Color32) {
+    let painter = ui.painter();
+    let body = Rect::from_center_size(center + vec2(0.0, 4.0), vec2(16.0, 11.0));
+    painter.rect_filled(body, 2.0, color);
+    // The shackle: a half circle on two short legs.
+    let top = center + vec2(0.0, -4.0);
+    let mut points = vec![top + vec2(-5.0, 2.0)];
+    for step in 0..=12 {
+        let angle = std::f32::consts::PI * (1.0 + step as f32 / 12.0);
+        points.push(top + vec2(5.0 * angle.cos(), 5.0 * angle.sin()));
+    }
+    points.push(top + vec2(5.0, 2.0));
+    painter.add(egui::Shape::line(points, Stroke::new(2.0, color)));
 }
 
 fn paint_memory_icon(ui: &Ui, center: Pos2, color: Color32) {

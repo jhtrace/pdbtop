@@ -3,6 +3,8 @@
 //
 //   busy.exe 30          keeps one CPU busy in burn_cpu for 30 seconds
 //   busy.exe 30 memory   also keeps allocating in keep_buffers
+//   busy.exe 30 lock     two threads fight over one lock: wait_for_lock
+//                        waits while hold_lock has it
 //
 // Build with symbols:  cl /nologo /O2 /Zi /EHsc busy.cpp /link /DEBUG
 
@@ -10,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -47,12 +50,56 @@ __declspec(noinline) void churn()
     std::free(buffer);
 }
 
+// hold_lock keeps the lock for a few milliseconds at a time, so
+// wait_for_lock spends most of its time blocked behind it.
+static std::mutex g_lock;
+
+__declspec(noinline) void hold_lock()
+{
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        g_sink = burn_cpu(3000000);
+    }
+    // Keeps the unlock from becoming a tail call, which would drop this
+    // function from the stack of the code that releases the lock.
+    g_sink = g_sink + 1;
+}
+
+__declspec(noinline) void wait_for_lock()
+{
+    std::lock_guard<std::mutex> guard(g_lock);
+    g_sink = g_sink + 1;
+}
+
+static void fight_over_lock(std::chrono::steady_clock::time_point end)
+{
+    std::thread holder([end] {
+        while (std::chrono::steady_clock::now() < end) {
+            hold_lock();
+            // A short gap outside the lock lets the waiter in.
+            g_sink = burn_cpu(100000);
+        }
+    });
+    std::thread waiter([end] {
+        while (std::chrono::steady_clock::now() < end) {
+            wait_for_lock();
+        }
+    });
+    holder.join();
+    waiter.join();
+}
+
 int main(int argc, char** argv)
 {
     int seconds = argc > 1 ? std::atoi(argv[1]) : 30;
     bool memory = argc > 2 && std::strcmp(argv[2], "memory") == 0;
+    bool lock = argc > 2 && std::strcmp(argv[2], "lock") == 0;
 
     auto end = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    if (lock) {
+        fight_over_lock(end);
+        return 0;
+    }
     while (std::chrono::steady_clock::now() < end) {
         if (memory) {
             keep_buffers();

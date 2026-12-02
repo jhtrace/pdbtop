@@ -16,6 +16,7 @@ use crate::profile::{
     build_report, call_paths,
 };
 use crate::source::{self, SourceMap};
+use crate::waits::{WaitTick, WaitWindow, build_wait_report, duration_text, wait_paths};
 
 /// Memory use of one process, in bytes.
 pub struct Memory {
@@ -37,6 +38,16 @@ pub trait System: Resolver {
     fn stop_heap(&mut self);
     /// Replaces the extra folders searched for PDB files.
     fn set_symbol_folders(&mut self, folders: &[String]);
+    /// Starts recording where threads of these processes wait, replacing
+    /// any earlier recording.
+    fn start_waits(&mut self, _pids: &[u32]) -> Result<(), String> {
+        Err("Recording waits is not available on this system yet.".to_string())
+    }
+    fn stop_waits(&mut self) {}
+    /// Waits that ended since the last call, or None when not recording.
+    fn take_waits(&mut self) -> Option<WaitTick> {
+        None
+    }
 }
 
 pub struct Options {
@@ -48,6 +59,7 @@ pub struct Options {
 const REFRESH: Duration = Duration::from_secs(1);
 const CALL_PATHS_SHOWN: usize = 5;
 const SOURCE_CONTEXT: u32 = 6;
+const WAITS_SETTLE: Duration = Duration::from_millis(2500);
 
 // ---------------------------------------------------------------------------
 // Plain text report (for `--seconds N`, scripts and CI)
@@ -55,15 +67,83 @@ const SOURCE_CONTEXT: u32 = 6;
 
 pub fn print_report(system: &mut dyn System, options: &Options, seconds: u64, top: usize) {
     let mut window = Window::new(Period::All);
+    let mut waits: Option<WaitWindow> = None;
     for _ in 0..seconds {
         std::thread::sleep(REFRESH);
         window.push(system.take_tick());
+        take_waits(system, &mut waits);
+    }
+    if waits.is_some() {
+        // Waits are paired up a little late; collect the last ones.
+        std::thread::sleep(WAITS_SETTLE);
+        take_waits(system, &mut waits);
     }
 
     print_cpu_report(&window, system, options, top);
     if let Some(snapshot) = system.heap_snapshot() {
         println!();
         print_heap_report(&snapshot, system, options, top);
+    }
+    if let Some(waits) = waits {
+        println!();
+        print_wait_report(&waits, system, options, top);
+    }
+}
+
+fn take_waits(system: &mut dyn System, waits: &mut Option<WaitWindow>) {
+    if let Some(tick) = system.take_waits() {
+        waits
+            .get_or_insert_with(|| WaitWindow::new(Period::All))
+            .push(tick);
+    }
+}
+
+fn print_wait_report(waits: &WaitWindow, system: &mut dyn System, options: &Options, top: usize) {
+    let rows = build_wait_report(waits, &options.filter, system);
+    println!(
+        "{:>10} {:>7} {:>10}  {:<18} {:<40} {:<32} MODULE",
+        "WAITED", "COUNT", "LONGEST", "KIND", "FUNCTION", "SOURCE"
+    );
+    for row in rows.iter().take(top) {
+        println!(
+            "{:>10} {:>7} {:>10}  {:<18} {:<40} {:<32} {}",
+            duration_text(row.stats.total),
+            row.stats.count,
+            duration_text(row.stats.longest),
+            row.kind,
+            cut(&row.function, 40),
+            cut(&source_text(&row.file, row.line), 32),
+            row.module
+        );
+    }
+    let Some(first) = rows.first() else {
+        println!("No waits matched.");
+        return;
+    };
+    println!();
+    println!(
+        "Most waiting: {} in {}",
+        first.function,
+        system.process_name(first.pid)
+    );
+    for path in wait_paths(waits, first, true, system, 3) {
+        println!();
+        let who = match path.pid {
+            0 => "the kernel (timer or finished I/O)".to_string(),
+            pid => format!("{} ({pid})", system.process_name(pid)),
+        };
+        println!(
+            "  woken by {who}: {} over {} waits",
+            duration_text(path.stats.total),
+            path.stats.count
+        );
+        for frame in &path.frames {
+            println!(
+                "    {:<50} {}",
+                cut(&frame.function, 50),
+                frame_source(frame)
+            );
+        }
     }
 }
 
