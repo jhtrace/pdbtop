@@ -84,7 +84,9 @@ impl Unwinding {
         let mut unwinder = UnwinderX86_64::new();
         let mut ranges = Vec::new();
         for mapping in procfs::executable_mappings(pid) {
-            let Some(elf) = self.files.get(&procfs::mapped_file(pid, &mapping)) else {
+            let Some(elf) =
+                procfs::mapped_file(pid, &mapping).and_then(|path| self.files.get(&path))
+            else {
                 continue;
             };
             let Some(svma) = elf.address_of_offset(mapping.offset) else {

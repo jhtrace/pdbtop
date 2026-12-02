@@ -6,6 +6,7 @@
 //! /usr/lib/debug by build id.
 
 use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -18,6 +19,8 @@ use crate::profile::Location;
 use crate::text::printable;
 
 const MAX_PROCESSES: usize = 256;
+/// DWARF readers kept; each can hold a lot of parsed debug info.
+const MAX_LOADERS: usize = 128;
 const MAX_CACHED_ADDRESSES: usize = 200_000;
 const MAPS_REFRESH: Duration = Duration::from_secs(2);
 
@@ -29,7 +32,9 @@ struct Process {
 pub struct Symbols {
     folders: Vec<PathBuf>,
     files: ElfCache,
-    debug: HashMap<PathBuf, Option<Rc<addr2line::Loader>>>,
+    /// DWARF readers by device and inode of the mapped file, so a library
+    /// used by many processes is read once.
+    debug: HashMap<(u64, u64), Option<Rc<addr2line::Loader>>>,
     processes: HashMap<u32, Process>,
     cache: HashMap<(u32, u64), Location>,
 }
@@ -68,7 +73,9 @@ impl Symbols {
             return unknown("?");
         };
         let module = printable(file_name(&mapping.path));
-        let path = procfs::mapped_file(pid, &mapping);
+        let Some(path) = procfs::mapped_file(pid, &mapping) else {
+            return unknown(&module);
+        };
         let Some(elf) = self.files.get(&path) else {
             return unknown(&module);
         };
@@ -143,14 +150,19 @@ impl Symbols {
     /// The DWARF reader for a mapped file: the file itself when it has
     /// debug info, else a separate debug file.
     fn loader(&mut self, path: &Path, original: &str) -> Option<Rc<addr2line::Loader>> {
-        if let Some(loader) = self.debug.get(path) {
+        let metadata = std::fs::metadata(path).ok()?;
+        let key = (metadata.dev(), metadata.ino());
+        if let Some(loader) = self.debug.get(&key) {
             return loader.clone();
+        }
+        if self.debug.len() >= MAX_LOADERS {
+            self.debug.clear();
         }
         let source = self.debug_file(path, original);
         let loader = source
             .and_then(|source| addr2line::Loader::new(source).ok())
             .map(Rc::new);
-        self.debug.insert(path.to_path_buf(), loader.clone());
+        self.debug.insert(key, loader.clone());
         loader
     }
 

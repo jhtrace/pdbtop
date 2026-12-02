@@ -70,8 +70,8 @@ pub fn parse_sample(body: &[u8]) -> Option<Sample<'_>> {
     let mut kernel_frames = Vec::new();
     let mut user_frames = Vec::new();
     let mut in_user = false;
-    for entry in chain.chunks_exact(8) {
-        let address = u64::from_ne_bytes(entry.try_into().ok()?);
+    for entry in chain.as_chunks::<8>().0 {
+        let address = u64::from_ne_bytes(*entry);
         match address {
             CONTEXT_KERNEL => in_user = false,
             CONTEXT_USER => in_user = true,
