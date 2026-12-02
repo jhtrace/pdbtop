@@ -22,8 +22,8 @@ use crate::profile::{
 use crate::source::{self, SourceLine, SourceMap};
 use crate::ui::System;
 use crate::waits::{
-    ThreadStats, WaitPath, WaitRow, WaitStats, WaitWindow, build_wait_report, duration_text,
-    wait_paths,
+    ThreadStats, WaitPath, WaitRow, WaitStats, WaitWindow, blame, build_wait_report, duration_text,
+    wait_kind, wait_paths,
 };
 
 const REFRESH: Duration = Duration::from_secs(1);
@@ -93,11 +93,24 @@ pub struct ThreadRow {
     pub name: String,
     /// The function it was started with.
     pub start: Option<Location>,
-    /// Still running now.
-    pub alive: bool,
     pub stats: ThreadStats,
     /// Share of one CPU over the time covered.
     pub cpu_percent: f64,
+    pub state: ThreadState,
+    /// "running Parser::ReadToken", "waiting on a lock in Cache::Get".
+    pub doing: String,
+}
+
+/// What a thread mostly did in the time covered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ThreadState {
+    Running,
+    Waiting,
+    /// Waiting, and its longest wait was on a lock.
+    Lock,
+    Exited,
+    /// Waits are not being recorded, so it is not known.
+    Unknown,
 }
 
 impl ThreadRow {
@@ -224,12 +237,64 @@ pub fn spawn(
             },
             settings,
             frame_for: None,
+            thread_stacks: HashMap::new(),
             names: HashMap::new(),
             thread_names: HashMap::new(),
             alive: Default::default(),
         };
         worker.run(start, commands);
     })
+}
+
+/// Sums up a thread: running when it spent at least half its time on a
+/// CPU, else waiting, named after where it waited longest.
+fn thread_activity(
+    alive: bool,
+    recording: bool,
+    stats: &ThreadStats,
+    ran_in: Option<String>,
+    waited_in: Option<(String, &'static str)>,
+) -> (ThreadState, String) {
+    if !alive {
+        return (ThreadState::Exited, "exited".to_string());
+    }
+    let running = |state| {
+        let doing = ran_in
+            .clone()
+            .map_or("running".to_string(), |f| format!("running {f}"));
+        (state, doing)
+    };
+    if !recording || stats.running + stats.waiting == 0 {
+        let doing = ran_in.map_or(String::new(), |f| format!("last seen in {f}"));
+        return (ThreadState::Unknown, doing);
+    }
+    if stats.running >= stats.waiting {
+        return running(ThreadState::Running);
+    }
+    match waited_in {
+        Some((function, "lock")) => (
+            ThreadState::Lock,
+            format!("waiting on a lock in {function}"),
+        ),
+        Some((function, "other" | "in kernel")) => {
+            (ThreadState::Waiting, format!("waiting in {function}"))
+        }
+        Some((function, kind)) => {
+            let what = match kind {
+                "condition variable" => "waiting on a condition variable",
+                "idle (thread pool)" => "idle in the thread pool",
+                "file I/O" => "waiting for file I/O",
+                "network" => "waiting for the network",
+                "sleep" => "sleeping",
+                "wait for object" => "waiting for an object",
+                "wait on address" => "waiting on an address",
+                "thread join" => "waiting for a thread to end",
+                _ => "waiting",
+            };
+            (ThreadState::Waiting, format!("{what} in {function}"))
+        }
+        None => (ThreadState::Waiting, "waiting".to_string()),
+    }
 }
 
 /// Seconds between a wait ending and the tracker handing it out.
@@ -254,6 +319,8 @@ struct Worker {
     names: HashMap<u32, String>,
     /// Which row and address `state.stack_frame` belongs to.
     frame_for: Option<(RowKey, u64)>,
+    /// The last CPU sample of each thread, for what it is running.
+    thread_stacks: HashMap<u32, (u32, Vec<u64>)>,
     settings: Settings,
 }
 
@@ -286,9 +353,13 @@ impl Worker {
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
-            let tick = system.take_tick();
+            let mut tick = system.take_tick();
             let waits = system.take_waits();
             if !self.state.paused {
+                if self.thread_stacks.len() > 20_000 {
+                    self.thread_stacks.clear();
+                }
+                self.thread_stacks.extend(std::mem::take(&mut tick.threads));
                 self.record_history(&tick, system.as_mut());
                 self.window.push(tick);
                 if let Some(waits) = waits {
@@ -525,7 +596,7 @@ impl Worker {
             None => Vec::new(),
         };
 
-        self.build_thread_rows();
+        self.build_thread_rows(system);
 
         // Call stacks and source for the selected row.
         let mut paths = Vec::new();
@@ -664,7 +735,7 @@ impl Worker {
 
     /// Every thread seen in the selected process: the ones alive now, and
     /// the ones that ran or waited while waits were recorded.
-    fn build_thread_rows(&mut self) {
+    fn build_thread_rows(&mut self, system: &mut dyn System) {
         let Some(pid) = self.state.selected else {
             self.state.thread_rows.clear();
             self.state.wake_links.clear();
@@ -674,18 +745,33 @@ impl Worker {
         let seconds = self.wait_window.seconds().max(1) as f64;
         let mut tids: Vec<u32> = self.alive.iter().copied().collect();
         tids.extend(stats.keys().filter(|tid| !self.alive.contains(tid)));
+        let longest = self.wait_window.longest_waits();
+        let recording = self.state.wait_pid == Some(pid);
         let mut rows: Vec<ThreadRow> = tids
             .into_iter()
             .map(|tid| {
                 let (name, start) = self.thread_names.get(&tid).cloned().unwrap_or_default();
                 let stats = stats.get(&tid).copied().unwrap_or_default();
+                let alive = self.alive.contains(&tid);
+                let ran_in = self
+                    .thread_stacks
+                    .get(&tid)
+                    .filter(|(stack_pid, _)| *stack_pid == pid)
+                    .and_then(|(_, frames)| blame(pid, frames, system))
+                    .map(|(_, location, _)| location.function);
+                let waited_in = longest
+                    .get(&tid)
+                    .and_then(|(frames, _)| blame(pid, frames, system))
+                    .map(|(_, location, inner)| (location.function, wait_kind(&inner)));
+                let (state, doing) = thread_activity(alive, recording, &stats, ran_in, waited_in);
                 ThreadRow {
                     tid,
                     name,
                     start,
-                    alive: self.alive.contains(&tid),
                     cpu_percent: stats.running as f64 / 1e9 / seconds * 100.0,
                     stats,
+                    state,
+                    doing,
                 }
             })
             .collect();

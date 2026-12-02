@@ -1,18 +1,23 @@
 //! A 3D picture of the threads of one process. Each thread is a ball,
-//! bigger when it uses more CPU. A line joins two threads when one woke
-//! the other, and dots run along it from the waker to the woken thread,
-//! more and faster for more wakes. The picture turns slowly; drag to turn
-//! it by hand, click a ball to pick that thread.
+//! bigger when it uses more CPU and coloured by what it mostly did:
+//! running, waiting, or waiting on a lock. A line joins two threads when
+//! one woke the other, and dots run along it from the waker to the woken
+//! thread, more and faster for more wakes. The picture turns slowly; drag
+//! to turn it, right-drag to move it, scroll to zoom, click a ball to see
+//! that thread in detail.
 //!
 //! Everything is drawn with the plain 2D painter, so it runs fine on a
 //! machine without a graphics card.
 
 use std::collections::HashMap;
 
-use eframe::egui::{Align2, Color32, FontId, Pos2, Sense, Stroke, Ui, vec2};
+use eframe::egui::{
+    self, Align2, Color32, FontId, Painter, PointerButton, Pos2, Rect, Sense, Stroke, Ui, Vec2,
+    vec2,
+};
 
 use super::theme::*;
-use super::worker::{ThreadRow, WakeLink};
+use super::worker::{ThreadRow, ThreadState, WakeLink};
 use crate::waits::duration_text;
 
 type Vec3 = [f32; 3];
@@ -41,6 +46,12 @@ const LINK_LENGTH: f32 = 1.2;
 const FRAME: u64 = 80;
 /// Most threads drawn; a process with more shows its busiest ones.
 const MAX_NODES: usize = 300;
+/// Threads that get a label without hovering.
+const LABELLED: usize = 6;
+
+const RUNNING: Color32 = Color32::from_rgb(0x4e, 0xc9, 0xb0);
+const LOCKED: Color32 = Color32::from_rgb(0xf1, 0x4c, 0x4c);
+const OTHER_PROCESS: Color32 = WAIT;
 
 struct Node {
     position: Vec3,
@@ -51,17 +62,45 @@ struct Node {
 struct Ball {
     tid: u32,
     label: String,
+    doing: String,
     /// 0 for a thread of another process.
     cpu_percent: f64,
     color: Color32,
+    locked: bool,
     row: Option<usize>,
 }
 
-#[derive(Default)]
 pub struct ThreadMap {
     nodes: HashMap<u32, Node>,
     yaw: f32,
     pitch: f32,
+    zoom: f32,
+    pan: Vec2,
+    /// The pointer was on a ball last frame; the turning stops so it
+    /// can be clicked.
+    holding: bool,
+}
+
+impl Default for ThreadMap {
+    fn default() -> Self {
+        ThreadMap {
+            nodes: HashMap::new(),
+            yaw: 0.0,
+            pitch: 0.0,
+            zoom: 1.0,
+            pan: Vec2::ZERO,
+            holding: false,
+        }
+    }
+}
+
+fn state_color(state: ThreadState) -> Color32 {
+    match state {
+        ThreadState::Running => RUNNING,
+        ThreadState::Waiting | ThreadState::Unknown => THREAD,
+        ThreadState::Lock => LOCKED,
+        ThreadState::Exited => TEXT_FAINT,
+    }
 }
 
 impl ThreadMap {
@@ -95,12 +134,24 @@ impl ThreadMap {
         self.settle(&links);
 
         let dt = ui.input(|i| i.stable_dt).min(0.1);
-        if response.dragged() {
+        if response.dragged_by(PointerButton::Primary) {
             let delta = response.drag_delta();
             self.yaw += delta.x * 0.01;
             self.pitch = (self.pitch + delta.y * 0.01).clamp(-1.4, 1.4);
-        } else {
+        } else if response.dragged_by(PointerButton::Secondary)
+            || response.dragged_by(PointerButton::Middle)
+        {
+            self.pan += response.drag_delta();
+        } else if !self.holding {
             self.yaw += SPIN * dt;
+        }
+        if response.hovered() {
+            let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+            self.zoom = (self.zoom * (scroll * 0.003).exp() * pinch).clamp(0.3, 8.0);
+        }
+        if response.double_clicked() {
+            self.zoom = 1.0;
+            self.pan = Vec2::ZERO;
         }
         let time = ui.input(|i| i.time) as f32;
 
@@ -110,9 +161,25 @@ impl ThreadMap {
             .values()
             .map(|n| length(n.position))
             .fold(1.0, f32::max);
+        // The picked thread's panel covers the right side; the picture
+        // moves left to make room.
+        let picked =
+            selected.and_then(|tid| balls.iter().find(|b| b.tid == tid && b.row.is_some()));
+        let panel = match picked {
+            Some(_) => details_area(rect),
+            None => Rect::NOTHING,
+        };
         let camera = Camera {
-            center: rect.center(),
-            zoom: rect.width().min(rect.height()) * 0.42 / radius,
+            center: rect.center() + self.pan
+                - vec2(
+                    if picked.is_some() {
+                        panel.width() / 2.0
+                    } else {
+                        0.0
+                    },
+                    0.0,
+                ),
+            zoom: rect.width().min(rect.height()) * 0.42 / radius * self.zoom,
             distance: radius * 3.0,
             yaw: self.yaw,
             pitch: self.pitch,
@@ -152,10 +219,12 @@ impl ThreadMap {
 
         let pointer = response.hover_pos();
         let mut hovered: Option<&Ball> = None;
-        let busiest = busiest(&balls, 8);
+        let busiest = busiest(&balls, LABELLED);
+        let zoom = self.zoom.sqrt();
+        let mut labels = Vec::new();
         for (near, at, ball) in order.iter().copied() {
             let size = 4.0 + 10.0 * (ball.cpu_percent / max_cpu).sqrt() as f32;
-            let size = size * (0.7 + 0.5 * near);
+            let size = size * (0.7 + 0.5 * near) * zoom;
             let color = ball.color.gamma_multiply(0.45 + 0.55 * near);
             painter.circle_filled(at, size * 2.4, color.gamma_multiply(0.06));
             painter.circle_filled(at, size * 1.6, color.gamma_multiply(0.14));
@@ -165,68 +234,73 @@ impl ThreadMap {
                 size * 0.35,
                 Color32::from_white_alpha(60),
             );
+            if ball.locked {
+                // A slow pulse, so threads stuck on a lock catch the eye.
+                let pulse = (time * 2.5).sin() * 0.5 + 0.5;
+                painter.circle_stroke(
+                    at,
+                    size + 3.0 + 3.0 * pulse,
+                    Stroke::new(1.2, LOCKED.gamma_multiply(0.3 + 0.5 * pulse)),
+                );
+            }
             if selected == Some(ball.tid) {
                 painter.circle_stroke(at, size + 4.0, Stroke::new(1.5, ACCENT));
             }
             if pointer.is_some_and(|p| p.distance(at) < size + 4.0) {
                 hovered = Some(ball);
             }
-            if busiest.contains(&ball.tid) || selected == Some(ball.tid) {
-                painter.text(
-                    at + vec2(size + 6.0, 0.0),
-                    Align2::LEFT_CENTER,
-                    &ball.label,
-                    FontId::proportional(11.5),
-                    TEXT.gamma_multiply(0.5 + 0.5 * near),
-                );
+            let shown = busiest.contains(&ball.tid) || selected == Some(ball.tid) || ball.locked;
+            if shown || hovered.is_some_and(|h| h.tid == ball.tid) {
+                labels.push((at, size, ball, near));
             }
         }
+        // On top of every ball, so a ball in front never hides a label.
+        // The picked thread, threads stuck on a lock and the busiest go
+        // first; a label that would cover another one waits for the pointer.
+        labels.sort_by(|a, b| {
+            let rank = |ball: &Ball| (selected == Some(ball.tid), ball.locked);
+            rank(b.2)
+                .cmp(&rank(a.2))
+                .then(b.2.cpu_percent.total_cmp(&a.2.cpu_percent))
+        });
+        // Labels keep off the legend and off the labelled balls.
+        let mut taken = vec![legend(&painter, rect), panel];
+        taken.extend(
+            labels
+                .iter()
+                .map(|(at, size, ..)| Rect::from_center_size(*at, Vec2::splat(size * 2.0))),
+        );
+        for (at, size, ball, near) in labels {
+            let hovering = hovered.is_some_and(|h| h.tid == ball.tid);
+            label(&painter, at, size, ball, near, &mut taken, hovering);
+        }
 
-        if links.is_empty() {
-            painter.text(
-                rect.left_bottom() + vec2(12.0, -12.0),
-                Align2::LEFT_BOTTOM,
-                "Record running and waiting to see which thread wakes which.",
-                FontId::proportional(12.0),
-                TEXT_FAINT,
-            );
+        let hint = if links.is_empty() {
+            "Record running and waiting to see which thread wakes which."
         } else {
-            painter.text(
-                rect.left_bottom() + vec2(12.0, -12.0),
-                Align2::LEFT_BOTTOM,
-                "Dots run from the thread that woke to the thread it woke. Drag to turn.",
-                FontId::proportional(12.0),
-                TEXT_FAINT,
-            );
+            "Drag to turn, right-drag to move, scroll to zoom, double-click to reset."
+        };
+        painter.text(
+            rect.left_bottom() + vec2(12.0, -12.0),
+            Align2::LEFT_BOTTOM,
+            hint,
+            FontId::proportional(12.0),
+            TEXT_FAINT,
+        );
+
+        if let Some(ball) = picked
+            && let Some(row) = ball.row.map(|index| &rows[index])
+        {
+            details(ui, panel, ball, row, &links, rows);
         }
 
+        self.holding = hovered.is_some();
         let mut clicked = None;
-        if let Some(ball) = hovered {
-            let row = ball.row.map(|index| &rows[index]);
-            let woke: u64 = links
-                .iter()
-                .filter(|l| l.from == ball.tid)
-                .map(|l| l.stats.count)
-                .sum();
-            let woken: u64 = links
-                .iter()
-                .filter(|l| l.to == ball.tid)
-                .map(|l| l.stats.count)
-                .sum();
-            let mut text = ball.label.clone();
-            if let Some(row) = row {
-                text += &format!(
-                    "\nCPU {:.1}%  ·  running {}  ·  waiting {}",
-                    row.cpu_percent,
-                    duration_text(row.stats.running),
-                    duration_text(row.stats.waiting)
-                );
-            }
-            text += &format!("\nwoke others {woke} times  ·  woken {woken} times");
-            response.clone().on_hover_text_at_pointer(text);
-            if response.clicked() && row.is_some() {
-                clicked = Some(ball.tid);
-            }
+        if let Some(ball) = hovered
+            && response.clicked()
+            && ball.row.is_some()
+        {
+            clicked = Some(ball.tid);
         }
 
         // Twelve frames a second is smooth enough for slow motion and keeps
@@ -311,8 +385,10 @@ fn balls(rows: &[ThreadRow], links: &[WakeLink]) -> Vec<Ball> {
         .map(|(index, row)| Ball {
             tid: row.tid,
             label: row.label(),
+            doing: row.doing.clone(),
             cpu_percent: row.cpu_percent,
-            color: if row.alive { THREAD } else { TEXT_FAINT },
+            color: state_color(row.state),
+            locked: row.state == ThreadState::Lock,
             row: Some(index),
         })
         .collect();
@@ -324,13 +400,179 @@ fn balls(rows: &[ThreadRow], links: &[WakeLink]) -> Vec<Ball> {
             balls.push(Ball {
                 tid: link.from,
                 label: format!("{} (process {})", link.from, link.from_pid),
+                doing: "another process".to_string(),
                 cpu_percent: 0.0,
-                color: WAIT,
+                color: OTHER_PROCESS,
+                locked: false,
                 row: None,
             });
         }
     }
     balls
+}
+
+/// The thread's name, and below it what it does, in its state's colour.
+/// The thread's name, and below it what it does in its state's colour,
+/// on a dark backing so it stays readable over balls and lines. Skipped
+/// when every spot around the ball would cover something already there,
+/// unless `always`.
+fn label(
+    painter: &Painter,
+    at: Pos2,
+    radius: f32,
+    ball: &Ball,
+    near: f32,
+    taken: &mut Vec<Rect>,
+    always: bool,
+) {
+    let fade = 0.5 + 0.5 * near;
+    let name = painter.layout_no_wrap(
+        ball.label.clone(),
+        FontId::proportional(11.5),
+        TEXT.gamma_multiply(fade),
+    );
+    let doing = painter.layout_no_wrap(
+        ball.doing.clone(),
+        FontId::proportional(10.5),
+        ball.color.gamma_multiply(0.85 * fade),
+    );
+    let size = vec2(
+        name.size().x.max(doing.size().x),
+        name.size().y + doing.size().y,
+    );
+    // Right of the ball, left of it, above it, below it.
+    let spots = [
+        Pos2::new(at.x + radius + 6.0, at.y - name.size().y),
+        Pos2::new(at.x - radius - 6.0 - size.x, at.y - name.size().y),
+        Pos2::new(at.x - size.x / 2.0, at.y - radius - 4.0 - size.y),
+        Pos2::new(at.x - size.x / 2.0, at.y + radius + 4.0),
+    ];
+    let backing = |top: Pos2| Rect::from_min_size(top, size).expand2(vec2(4.0, 1.0));
+    let free = spots
+        .into_iter()
+        .find(|top| !taken.iter().any(|r| r.intersects(backing(*top))));
+    let Some(top) = free.or(always.then_some(spots[0])) else {
+        return;
+    };
+    let backing = backing(top);
+    taken.push(backing);
+    painter.rect_filled(backing, 3.0, SIDE.gamma_multiply(0.8));
+    let line = name.size().y;
+    painter.galley(top, name, TEXT);
+    painter.galley(top + vec2(0.0, line), doing, TEXT);
+}
+
+/// What the size, the colours and the moving dots mean. Returns the
+/// space it covers.
+fn legend(painter: &Painter, rect: Rect) -> Rect {
+    let entries: [(Color32, &str); 5] = [
+        (RUNNING, "mostly running"),
+        (THREAD, "mostly waiting"),
+        (LOCKED, "waiting on a lock"),
+        (TEXT_FAINT, "exited"),
+        (OTHER_PROCESS, "thread of another process"),
+    ];
+    let font = FontId::proportional(11.0);
+    let mut at = rect.left_top() + vec2(14.0, 16.0);
+    for (color, text) in entries {
+        painter.circle_filled(at, 4.0, color);
+        painter.text(
+            at + vec2(10.0, 0.0),
+            Align2::LEFT_CENTER,
+            text,
+            font.clone(),
+            TEXT_DIM,
+        );
+        at.y += 16.0;
+    }
+    at.y += 4.0;
+    for text in [
+        "bigger ball: more CPU",
+        "moving dots: one thread waking another",
+    ] {
+        painter.text(
+            at - vec2(4.0, 0.0),
+            Align2::LEFT_CENTER,
+            text,
+            font.clone(),
+            TEXT_FAINT,
+        );
+        at.y += 16.0;
+    }
+    Rect::from_min_max(rect.left_top(), Pos2::new(rect.left() + 230.0, at.y))
+}
+
+/// Where the panel about the picked thread goes: the top right corner.
+fn details_area(rect: Rect) -> Rect {
+    let width = 300.0;
+    Rect::from_min_size(
+        rect.right_top() + vec2(-width - 12.0, 12.0),
+        vec2(width, rect.height() - 24.0),
+    )
+}
+
+/// A panel in the top right corner about the picked thread.
+fn details(
+    ui: &mut Ui,
+    area: Rect,
+    ball: &Ball,
+    row: &ThreadRow,
+    links: &[&WakeLink],
+    rows: &[ThreadRow],
+) {
+    let name = |tid: u32| {
+        rows.iter()
+            .find(|r| r.tid == tid)
+            .map_or(tid.to_string(), ThreadRow::label)
+    };
+    let mut woken_by: Vec<&&WakeLink> = links.iter().filter(|l| l.to == row.tid).collect();
+    woken_by.sort_by_key(|l| std::cmp::Reverse(l.stats.count));
+    let mut woke: Vec<&&WakeLink> = links.iter().filter(|l| l.from == row.tid).collect();
+    woke.sort_by_key(|l| std::cmp::Reverse(l.stats.count));
+
+    let width = area.width();
+    let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
+    egui::Frame::new()
+        .fill(EDITOR.gamma_multiply(0.94))
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(6)
+        .inner_margin(12)
+        .show(&mut ui, |ui| {
+            ui.set_width(width - 24.0);
+            let small = |text: String| egui::RichText::new(text).color(TEXT_DIM).small();
+            ui.label(egui::RichText::new(&ball.label).color(TEXT_BRIGHT).strong());
+            if !ball.doing.is_empty() {
+                ui.label(egui::RichText::new(&ball.doing).color(ball.color));
+            }
+            if let Some(start) = &row.start {
+                ui.label(small(format!("started in {}", start.function)));
+            }
+            ui.add_space(6.0);
+            ui.label(small(format!(
+                "CPU {:.1}%   running {}   waiting {}",
+                row.cpu_percent,
+                duration_text(row.stats.running),
+                duration_text(row.stats.waiting)
+            )));
+            ui.label(small(format!("{} waits", row.stats.waits)));
+            let list =
+                |ui: &mut Ui, title: &str, links: &[&&WakeLink], other: fn(&WakeLink) -> u32| {
+                    if links.is_empty() {
+                        return;
+                    }
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(title).color(TEXT).small());
+                    for link in links.iter().take(4) {
+                        ui.label(small(format!(
+                            "  {}  ({} times)",
+                            name(other(link)),
+                            link.stats.count
+                        )));
+                    }
+                };
+            list(ui, "Woken most by", &woken_by, |l| l.from);
+            list(ui, "Woke most", &woke, |l| l.to);
+        });
 }
 
 fn busiest(balls: &[Ball], count: usize) -> Vec<u32> {

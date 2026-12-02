@@ -200,6 +200,13 @@ impl System for DemoSystem {
             tick.stacks.insert((DEMO_PID, frames.to_vec()), *count);
         }
         tick.stacks.insert((77, vec![0x9000]), 150);
+        // What each demo thread was last seen running.
+        tick.threads
+            .insert(4301, (DEMO_PID, vec![0x1002, 0x2004, 0x4001, 0x5000]));
+        for tid in 4302..4306 {
+            tick.threads
+                .insert(tid, (DEMO_PID, vec![0x3001, 0x4003, 0x5000]));
+        }
 
         let busy: u64 = tick.stacks.values().sum();
         tick.samples = SAMPLES_PER_SECOND;
@@ -323,6 +330,16 @@ impl System for DemoSystem {
             );
         }
         tick.threads.insert(4306, thread(20, 980, 40));
+        // Workers wait for work, one is stuck behind the cache lock, and
+        // the logger waits for the disk.
+        let queue = vec![KERNEL, 0xB004, 0xD002, 0x5000];
+        for tid in 4302..4305 {
+            tick.longest.insert(tid, (queue.clone(), ms(9)));
+        }
+        let lock = vec![KERNEL, 0xA004, 0x8004, 0x4001, 0x5000];
+        tick.longest.insert(4305, (lock, ms(14)));
+        let disk = vec![KERNEL, 0xC004, 0xF003, 0x5000];
+        tick.longest.insert(4306, (disk, ms(22)));
         for (frames, waker, count, total, longest) in waits {
             tick.waits.insert(
                 WaitKey {

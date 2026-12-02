@@ -122,6 +122,8 @@ pub struct WaitTick {
     pub threads: HashMap<u32, ThreadStats>,
     /// Which thread woke which, and the waiting that ended.
     pub wakes: HashMap<WakeKey, WaitStats>,
+    /// Each thread's longest wait: thread id -> (stack, nanoseconds).
+    pub longest: HashMap<u32, (Vec<u64>, u64)>,
 }
 
 impl WaitTick {
@@ -134,6 +136,16 @@ impl WaitTick {
         }
         for (key, stats) in &other.wakes {
             self.wakes.entry(*key).or_default().merge(stats);
+        }
+        for (tid, wait) in &other.longest {
+            self.note_wait(*tid, &wait.0, wait.1);
+        }
+    }
+
+    fn note_wait(&mut self, tid: u32, frames: &[u64], duration: u64) {
+        let longest = self.longest.get(&tid).map_or(0, |wait| wait.1);
+        if duration > longest || !self.longest.contains_key(&tid) {
+            self.longest.insert(tid, (frames.to_vec(), duration));
         }
     }
 }
@@ -378,6 +390,7 @@ impl WaitTracker {
                         .or_default()
                         .add(duration);
                 }
+                self.tick.note_wait(tid, &stack.frames, duration);
                 let key = WaitKey {
                     pid: stack.pid,
                     frames: stack.frames,
@@ -485,6 +498,17 @@ impl WaitWindow {
         threads
     }
 
+    /// Each thread's longest wait in the time covered: (stack, nanoseconds).
+    pub fn longest_waits(&self) -> HashMap<u32, (Vec<u64>, u64)> {
+        let mut longest = WaitTick::default();
+        for tick in self.ticks() {
+            for (tid, wait) in &tick.longest {
+                longest.note_wait(*tid, &wait.0, wait.1);
+            }
+        }
+        longest.longest
+    }
+
     /// Which thread woke which thread of process `pid`, and how much
     /// waiting that ended.
     pub fn wakes(&self, threads: &HashMap<u32, ThreadStats>) -> HashMap<WakeKey, WaitStats> {
@@ -564,7 +588,7 @@ fn is_user_code(location: &Location) -> bool {
 /// code, else the first frame outside system libraries, else the first
 /// user frame. Returns the frame's address, its location, and the
 /// locations of the frames inside it (which tell what kind of wait it is).
-fn blame(
+pub fn blame(
     pid: u32,
     frames: &[u64],
     resolver: &mut dyn Resolver,
@@ -584,7 +608,7 @@ fn blame(
 /// next to the user's code come first: they are public functions with
 /// exact names, while deeper ones may only be named after the nearest
 /// export when there is no PDB for the system DLL.
-fn wait_kind(inner: &[Location]) -> &'static str {
+pub fn wait_kind(inner: &[Location]) -> &'static str {
     const KINDS: &[(&str, &str)] = &[
         ("CriticalSection", "lock"),
         ("SRWLock", "lock"),

@@ -28,6 +28,8 @@ pub struct Tick {
     pub idle_samples: u64,
     /// (process id, frames) -> how many samples had exactly that stack.
     pub stacks: HashMap<(u32, Vec<u64>), u64>,
+    /// The last stack sampled on each thread: thread id -> (process, frames).
+    pub threads: HashMap<u32, (u32, Vec<u64>)>,
 }
 
 /// Collects events as they arrive from ETW.
@@ -78,6 +80,9 @@ impl Recorder {
         if stack.process_id == 0 || stack.frames.is_empty() {
             return;
         }
+        self.tick
+            .threads
+            .insert(stack.thread_id, (stack.process_id, stack.frames.clone()));
         *self
             .tick
             .stacks

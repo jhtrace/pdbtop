@@ -917,7 +917,7 @@ impl App {
             Column::new("WAITS", 70.0, true),
             Column::new("THREAD", 0.0, false),
             Column::new("STARTED IN", 260.0, false),
-            Column::new("STATE", 80.0, false),
+            Column::new("WHAT IT DOES", 280.0, false),
         ];
         let max = model
             .thread_rows
@@ -954,7 +954,7 @@ impl App {
                             source_text(&start.file, start.line)
                         )
                     }),
-                    if row.alive { "running" } else { "exited" }.to_string(),
+                    row.doing.clone(),
                 ],
             })
             .collect();
