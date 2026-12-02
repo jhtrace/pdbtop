@@ -89,17 +89,29 @@ What to keep in mind:
 pdbtop uses DbgHelp, so it looks for PDBs where Visual Studio does: the
 path stored in the binary, the binary's own folder, and `_NT_SYMBOL_PATH`.
 
-If your PDBs are somewhere else:
+If your PDBs are somewhere else, for example a build output copied into a
+VM, point pdbtop at the folder. Its subfolders are searched too:
 
 ```
-pdbtop --name myapp --symbols D:\builds\1234\pdb
+pdbtop --name myapp --symbols D:\copy\build
 ```
 
-If the binary was built on another machine, the source paths in the PDB
-point there. Map them to your checkout:
+The PDB stores source paths from the machine that built it. To show
+source lines, give the folder that holds a copy of the sources:
 
 ```
-pdbtop --name myapp --source-map D:\agent\_work\1\s=C:\src\myapp
+pdbtop --name myapp --source D:\copy\src
+```
+
+You do not need to know where the build ran. A build path like
+`E:\agent\_work\7\s\lib\parser.cpp` is looked up as `lib\parser.cpp`
+under that folder, then as `parser.cpp`. Both options can be repeated.
+
+If you know the build machine's prefix, `--source-map FROM=TO` replaces it
+directly:
+
+```
+pdbtop --name myapp --source-map E:\agent\_work\7\s=C:\src\myapp
 ```
 
 ## How it works
