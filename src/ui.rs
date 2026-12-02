@@ -99,6 +99,45 @@ fn print_cpu_report(window: &Window, system: &mut dyn System, options: &Options,
     println!("Hottest: {} in {}", hottest.function, hottest.process);
     let paths = call_paths(window, hottest, system, 3);
     print_paths(&paths, |samples| format!("{samples} samples"));
+    if hottest.address != 0 {
+        print_stack_frame(system, hottest.pid, hottest.address, &hottest.function);
+    }
+}
+
+fn print_stack_frame(system: &mut dyn System, pid: u32, address: u64, function: &str) {
+    let Some(frame) = system.stack_frame(pid, address) else {
+        return;
+    };
+    println!();
+    match frame.frame_bytes {
+        Some(bytes) => println!("Stack frame of {function}: {bytes} bytes per call"),
+        None => println!("Stack frame of {function}: size unknown (32-bit code)"),
+    }
+    if frame.variables.is_empty() {
+        println!("  no variables in the PDB for this function");
+        return;
+    }
+    println!("  {:>8}  {:<24} TYPE", "BYTES", "NAME");
+    for variable in &frame.variables {
+        let mut notes = Vec::new();
+        if variable.parameter {
+            notes.push("parameter");
+        }
+        if variable.in_register {
+            notes.push("in a register");
+        }
+        let notes = if notes.is_empty() {
+            String::new()
+        } else {
+            format!("  ({})", notes.join(", "))
+        };
+        println!(
+            "  {:>8}  {:<24} {}{notes}",
+            variable.size,
+            cut(&variable.name, 24),
+            variable.type_name
+        );
+    }
 }
 
 fn print_heap_report(

@@ -3,7 +3,7 @@
 
 use crate::events::HeapEvent;
 use crate::memory::{HeapLedger, HeapSnapshot};
-use crate::profile::{Location, Resolver, Tick};
+use crate::profile::{Location, Resolver, StackFrame, Tick, Variable};
 use crate::ui::{Memory, System};
 
 const DEMO_PID: u32 = 4242;
@@ -101,6 +101,41 @@ impl Resolver for DemoSystem {
                 line: 0,
             },
         }
+    }
+
+    fn stack_frame(&mut self, pid: u32, address: u64) -> Option<StackFrame> {
+        let function = self.locate(pid, address).function;
+        let variable = |name: &str, type_name: &str, size, parameter, in_register| Variable {
+            name: name.to_string(),
+            type_name: type_name.to_string(),
+            size,
+            parameter,
+            in_register,
+        };
+        let (frame_bytes, variables) = match function.as_str() {
+            "Parser::ReadToken" => (
+                88,
+                vec![
+                    variable("token", "Token", 48, false, false),
+                    variable("word", "std::basic_string<char>", 32, false, false),
+                    variable("this", "Parser*", 8, true, true),
+                ],
+            ),
+            "Scanner::ScanFile" => (
+                4296,
+                vec![
+                    variable("buffer", "char[4096]", 4096, false, false),
+                    variable("parser", "Parser", 104, false, false),
+                    variable("path", "const std::filesystem::path&", 8, true, true),
+                    variable("root", "Node*", 8, false, true),
+                ],
+            ),
+            _ => (56, vec![variable("this", "void*", 8, true, true)]),
+        };
+        Some(StackFrame {
+            frame_bytes: Some(frame_bytes),
+            variables,
+        })
     }
 
     fn process_name(&mut self, pid: u32) -> String {

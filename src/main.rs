@@ -11,6 +11,9 @@ mod profile;
 mod source;
 mod text;
 mod ui;
+// Only the Windows symbol code reads unwind data.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod unwind;
 #[cfg(windows)]
 mod windows;
 

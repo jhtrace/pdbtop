@@ -57,6 +57,21 @@ Samples that never reached user code show as `[kernel]`.
 Keys in the terminal view: arrows to move, Enter for call stacks and source, Esc to go back,
 `m` to switch between CPU and memory (with `--heap`), `p` to pause, `q` to quit.
 
+## Stack frames
+
+Pick a row and open the Stack frame tab to see what one call of that
+function puts on the stack: the frame size, and its parameters and local
+variables with their types and sizes, largest first. The text report
+prints the same for the hottest function.
+
+- The frame size is read from the x64 unwind data in the binary, so it is
+  exact even without a PDB. It covers locals, saved registers and the
+  return address. 32-bit code has no such data, so the size is unknown.
+- Variables come from the PDB. Optimized builds keep some of them in
+  registers (marked so) or remove them entirely, and functions inlined
+  into this one are not listed. Debug builds show everything.
+- Only sizes and types are shown, never values.
+
 ## Memory: who holds it
 
 ```

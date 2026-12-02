@@ -155,11 +155,37 @@ impl Location {
     }
 }
 
+/// What one call of a function puts on the stack, read from the binary
+/// and its PDB.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StackFrame {
+    /// Bytes the function reserves on each call, return address included.
+    /// None when the binary has no unwind data for it (32-bit code).
+    pub frame_bytes: Option<u64>,
+    /// Parameters and local variables, largest first. Empty without a
+    /// PDB, and incomplete in optimized builds.
+    pub variables: Vec<Variable>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Variable {
+    pub name: String,
+    pub type_name: String,
+    pub size: u64,
+    pub parameter: bool,
+    /// Kept in a register, so it takes no stack space of its own.
+    pub in_register: bool,
+}
+
 /// Looks up symbols and process names. Implemented with DbgHelp on Windows
 /// and with a fake in tests.
 pub trait Resolver {
     fn locate(&mut self, pid: u32, address: u64) -> Location;
     fn process_name(&mut self, pid: u32) -> String;
+    /// The stack frame of the function that contains `address`.
+    fn stack_frame(&mut self, _pid: u32, _address: u64) -> Option<StackFrame> {
+        None
+    }
 }
 
 /// Which processes to show. Empty means all of them.
@@ -197,6 +223,9 @@ pub struct Row {
     pub process: String,
     pub function: String,
     pub module: String,
+    /// An address inside the function, for looking up its stack frame.
+    /// 0 for kernel time.
+    pub address: u64,
     /// The source line inside this function that got the most samples.
     pub file: Option<String>,
     pub line: u32,
@@ -252,6 +281,7 @@ pub fn build_report(window: &Window, filter: &Filter, resolver: &mut dyn Resolve
     // Group addresses into functions, and remember which line was hottest.
     struct Group {
         location: Location,
+        address: u64,
         samples: u64,
         line_samples: HashMap<(Option<String>, u32), u64>,
     }
@@ -264,6 +294,7 @@ pub fn build_report(window: &Window, filter: &Filter, resolver: &mut dyn Resolve
         let key = (pid, location.module.clone(), location.function.clone());
         let group = groups.entry(key).or_insert_with(|| Group {
             location: location.clone(),
+            address: address.unwrap_or(0),
             samples: 0,
             line_samples: HashMap::new(),
         });
@@ -287,6 +318,7 @@ pub fn build_report(window: &Window, filter: &Filter, resolver: &mut dyn Resolve
                 process: resolver.process_name(pid),
                 function,
                 module,
+                address: group.address,
                 file,
                 line,
                 samples: group.samples,

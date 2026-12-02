@@ -15,13 +15,17 @@
 
 volatile unsigned long long g_sink;
 
+// The volatile array stays on the stack even in an optimized build, so CI
+// can check that pdbtop reports a 4 KB local and a frame of at least that.
 __declspec(noinline) unsigned long long burn_cpu(unsigned long long rounds)
 {
+    volatile unsigned long long history[512];
     unsigned long long value = 1;
     for (unsigned long long i = 0; i < rounds; ++i) {
         value = value * 6364136223846793005ULL + 1442695040888963407ULL;
+        history[i & 511] = value;
     }
-    return value;
+    return value + history[rounds & 511];
 }
 
 // Holds on to everything it allocates, like a cache that never evicts.

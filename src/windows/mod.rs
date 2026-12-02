@@ -1,6 +1,7 @@
 //! Everything that only works on Windows.
 
 mod cpu;
+mod frame;
 mod heap;
 mod process;
 mod session;
@@ -9,7 +10,7 @@ mod symbols;
 use std::collections::HashMap;
 
 use crate::memory::HeapSnapshot;
-use crate::profile::{Filter, Location, Resolver, Tick};
+use crate::profile::{Filter, Location, Resolver, StackFrame, Tick};
 use crate::ui::{Memory, System};
 
 pub use process::{hide_own_console, is_elevated, restart_elevated};
@@ -60,6 +61,10 @@ fn heap_pids(filter: &Filter) -> Result<Vec<u32>, String> {
 impl Resolver for WindowsSystem {
     fn locate(&mut self, pid: u32, address: u64) -> Location {
         self.symbols.locate(pid, address)
+    }
+
+    fn stack_frame(&mut self, pid: u32, address: u64) -> Option<StackFrame> {
+        self.symbols.stack_frame(pid, address)
     }
 
     fn process_name(&mut self, pid: u32) -> String {

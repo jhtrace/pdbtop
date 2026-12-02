@@ -54,6 +54,8 @@ struct App {
     /// The source position last scrolled to, so the view jumps only when
     /// a different line is picked.
     scrolled_to: Option<(String, u32)>,
+    /// The bottom left panel shows the stack frame instead of call stacks.
+    show_frame: bool,
 }
 
 impl App {
@@ -70,6 +72,7 @@ impl App {
             source_input: String::new(),
             folder_error: None,
             scrolled_to: None,
+            show_frame: false,
         }
     }
 
@@ -594,6 +597,7 @@ impl App {
             Column::new("HELD", 130.0, true),
             Column::new("BLOCKS", 80.0, true),
             Column::new("ALLOCS", 80.0, true),
+            Column::new("AVG SIZE", 90.0, true),
             Column::new("FUNCTION", 0.0, false),
             Column::new("SOURCE", 230.0, false),
             Column::new("MODULE", 150.0, false),
@@ -616,6 +620,7 @@ impl App {
                     megabytes(row.live_bytes),
                     row.live_blocks.to_string(),
                     row.allocations.to_string(),
+                    byte_size(row.live_bytes / row.live_blocks.max(1)),
                     row.function.clone(),
                     source_text(&row.file, row.line),
                     row.module.clone(),
@@ -940,8 +945,16 @@ impl App {
             .size_range(240.0..=900.0)
             .frame(egui::Frame::new().fill(EDITOR))
             .show(ui, |ui| {
-                panel_title(ui, "CALL STACKS", "");
-                self.call_stacks(ui, model);
+                let tabs = ["CALL STACKS", "STACK FRAME"];
+                let active = usize::from(self.show_frame);
+                if let Some(tab) = panel_tabs(ui, &tabs, active, "") {
+                    self.show_frame = tab == 1;
+                }
+                if self.show_frame {
+                    stack_frame_view(ui, model);
+                } else {
+                    self.call_stacks(ui, model);
+                }
             });
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(EDITOR))
@@ -950,7 +963,7 @@ impl App {
                     .source
                     .as_ref()
                     .map_or(String::new(), |s| s.path.clone());
-                panel_title(ui, "SOURCE", &path);
+                panel_tabs(ui, &["SOURCE"], 0, &path);
                 self.source_view(ui, model);
             });
     }
@@ -1041,28 +1054,171 @@ impl App {
     }
 }
 
-fn panel_title(ui: &mut Ui, title: &str, detail: &str) {
+/// A panel header like an editor's bottom panel: tab titles with the
+/// active one underlined, and a dim detail text after them. Returns the
+/// tab that was clicked.
+fn panel_tabs(ui: &mut Ui, tabs: &[&str], active: usize, detail: &str) -> Option<usize> {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-    let painter = ui.painter();
-    painter.text(
-        Pos2::new(rect.left() + 12.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        title,
-        FontId::proportional(11.0),
-        TEXT_BRIGHT,
-    );
-    painter.with_clip_rect(rect.shrink2(vec2(12.0, 0.0))).text(
-        Pos2::new(rect.left() + 110.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        detail,
-        FontId::proportional(11.5),
-        TEXT_FAINT,
-    );
-    painter.hline(
-        (rect.left() + 12.0)..=(rect.left() + 12.0 + if title == "SOURCE" { 46.0 } else { 80.0 }),
-        rect.bottom() - 1.0,
-        Stroke::new(1.0, ACCENT),
-    );
+    let mut clicked = None;
+    let mut x = rect.left() + 12.0;
+    for (index, title) in tabs.iter().enumerate() {
+        let color = if index == active {
+            TEXT_BRIGHT
+        } else {
+            TEXT_DIM
+        };
+        let galley =
+            ui.painter()
+                .layout_no_wrap(title.to_string(), FontId::proportional(11.0), color);
+        let width = galley.size().x;
+        let tab = Rect::from_min_max(
+            Pos2::new(x, rect.top()),
+            Pos2::new(x + width, rect.bottom()),
+        );
+        let response = ui.interact(
+            tab,
+            ui.scope_id().with(("panel tab", *title)),
+            Sense::click(),
+        );
+        if response.clicked() {
+            clicked = Some(index);
+        }
+        let painter = ui.painter();
+        painter.galley(
+            Pos2::new(x, rect.center().y - galley.size().y / 2.0),
+            galley,
+            color,
+        );
+        if index == active {
+            painter.hline(tab.x_range(), rect.bottom() - 1.0, Stroke::new(1.0, ACCENT));
+        }
+        x += width + 20.0;
+    }
+    ui.painter()
+        .with_clip_rect(rect.shrink2(vec2(12.0, 0.0)))
+        .text(
+            Pos2::new(x + 10.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            detail,
+            FontId::proportional(11.5),
+            TEXT_FAINT,
+        );
+    clicked
+}
+
+/// The selected function's stack frame: its size per call and the
+/// variables that take the space, largest first.
+fn stack_frame_view(ui: &mut Ui, model: &Model) {
+    let Some(row) = &model.row else {
+        empty_note(
+            ui,
+            "Click a row to see what one call of that function puts on the stack.",
+        );
+        return;
+    };
+    let Some(frame) = &model.stack_frame else {
+        empty_note(ui, "No stack information for this function.");
+        return;
+    };
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(12.0);
+        ui.label(RichText::new(&row.function).monospace().color(FUNCTION));
+        let text = match frame.frame_bytes {
+            Some(bytes) => format!("uses {} of stack per call", byte_size(bytes)),
+            None => "stack size unknown (32-bit code)".to_string(),
+        };
+        ui.label(RichText::new(text).color(TEXT_BRIGHT));
+    });
+    ui.add_space(6.0);
+    if frame.variables.is_empty() {
+        empty_note(
+            ui,
+            "No variables found. The PDB may be missing, or the build was optimized so \
+             much that nothing is kept on the stack.",
+        );
+        return;
+    }
+
+    let largest = frame
+        .frame_bytes
+        .unwrap_or(0)
+        .max(frame.variables[0].size)
+        .max(1);
+    egui::ScrollArea::vertical()
+        .id_salt("frame")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for variable in &frame.variables {
+                let width = ui.available_width();
+                let (rect, response) =
+                    ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::hover());
+                let painter = ui.painter();
+                if response.hovered() {
+                    painter.rect_filled(rect, 0.0, HOVER);
+                }
+                let fraction = variable.size as f32 / largest as f32;
+                let bar = Rect::from_min_size(
+                    Pos2::new(rect.left() + 12.0, rect.center().y - 6.0),
+                    vec2((64.0 * fraction).max(1.0), 12.0),
+                );
+                painter.rect_filled(bar, 2.0, CPU.gamma_multiply(0.35));
+                painter.text(
+                    Pos2::new(rect.left() + 136.0, rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    byte_size(variable.size),
+                    FontId::monospace(12.5),
+                    TEXT,
+                );
+                let name = painter.layout_no_wrap(
+                    variable.name.clone(),
+                    FontId::monospace(12.5),
+                    TEXT_BRIGHT,
+                );
+                let name_width = name.size().x;
+                painter.galley(
+                    Pos2::new(rect.left() + 150.0, rect.center().y - name.size().y / 2.0),
+                    name,
+                    TEXT_BRIGHT,
+                );
+                let mut detail = variable.type_name.clone();
+                if variable.parameter {
+                    detail.push_str("  parameter");
+                }
+                if variable.in_register {
+                    detail.push_str("  in a register");
+                }
+                painter.with_clip_rect(rect).text(
+                    Pos2::new(rect.left() + 162.0 + name_width, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    detail,
+                    FontId::monospace(12.0),
+                    TEXT_FAINT,
+                );
+            }
+            ui.add_space(8.0);
+            indented(ui, |ui| {
+                ui.label(
+                    RichText::new(
+                        "The frame size comes from the binary and is exact. Variables come \
+                         from the PDB; optimized builds keep some in registers or drop them, \
+                         and the rest of the frame is saved registers and temporaries.",
+                    )
+                    .small()
+                    .color(TEXT_FAINT),
+                );
+            });
+        });
+}
+
+fn byte_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }
 
 fn frame_row(ui: &mut Ui, frame: &Location, selected: bool) -> egui::Response {
@@ -1182,10 +1338,21 @@ fn restart_as_admin(_ui: &mut Ui) {}
 
 fn empty_note(ui: &mut Ui, text: &str) {
     ui.add_space(10.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.add_space(14.0);
+    indented(ui, |ui| {
         ui.label(RichText::new(text).color(TEXT_FAINT));
     });
+}
+
+/// Wrapped text that keeps its left margin on every line.
+fn indented(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+    egui::Frame::new()
+        .inner_margin(egui::Margin {
+            left: 14,
+            right: 14,
+            top: 0,
+            bottom: 0,
+        })
+        .show(ui, add_contents);
 }
 
 fn source_text(file: &Option<String>, line: u32) -> String {
