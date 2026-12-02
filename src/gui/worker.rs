@@ -158,6 +158,7 @@ pub fn spawn(
             ctx,
             window: Window::new(settings.period),
             wait_window: WaitWindow::new(settings.period),
+            stale_waits: 0,
             source_map: SourceMap::new(&settings.source_maps, settings.source_folders.clone())
                 .unwrap_or_default(),
             state: Model {
@@ -175,11 +176,17 @@ pub fn spawn(
     })
 }
 
+/// Seconds between a wait ending and the tracker handing it out.
+const WAITS_DELAY: usize = 2;
+
 struct Worker {
     model: Arc<Mutex<Model>>,
     ctx: egui::Context,
     window: Window,
     wait_window: WaitWindow,
+    /// Wait ticks still to drop after a pause: they hold waits from the
+    /// paused seconds, which have no place in the history.
+    stale_waits: usize,
     source_map: SourceMap,
     /// The model being built; copied out on publish.
     state: Model,
@@ -225,9 +232,13 @@ impl Worker {
                 self.record_history(&tick, system.as_mut());
                 self.window.push(tick);
                 if let Some(waits) = waits {
-                    // Waits come out about two seconds after they end.
-                    let second = self.window.next_second().saturating_sub(1 + 2);
-                    self.wait_window.push(second, waits);
+                    if self.stale_waits > 0 {
+                        self.stale_waits -= 1;
+                    } else {
+                        // Waits come out about two seconds after they end.
+                        let second = self.window.next_second().saturating_sub(1 + WAITS_DELAY);
+                        self.wait_window.push(second, waits);
+                    }
                 }
                 self.refresh(system.as_mut());
             }
@@ -323,7 +334,12 @@ impl Worker {
                     }
                 }
             }
-            Command::Pause(paused) => state.paused = paused,
+            Command::Pause(paused) => {
+                if state.paused && !paused {
+                    self.stale_waits = WAITS_DELAY + 1;
+                }
+                state.paused = paused;
+            }
         }
     }
 
