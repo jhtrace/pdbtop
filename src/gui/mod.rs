@@ -1,6 +1,7 @@
 //! The window: processes and folders on the left, the hottest functions in
 //! the middle, call stacks and source code below.
 
+mod map;
 mod theme;
 mod worker;
 
@@ -66,6 +67,9 @@ struct App {
     show_frame: bool,
     /// Where a drag across a chart started, as a second number.
     drag_from: Option<usize>,
+    /// The Threads view shows the table instead of the 3D map.
+    thread_table: bool,
+    thread_map: map::ThreadMap,
 }
 
 impl App {
@@ -84,6 +88,8 @@ impl App {
             scrolled_to: None,
             show_frame: false,
             drag_from: None,
+            thread_table: false,
+            thread_map: map::ThreadMap::default(),
         }
     }
 
@@ -172,6 +178,7 @@ impl App {
             (View::Cpu, "CPU"),
             (View::Heap, "Heap memory"),
             (View::Waits, "Waits and locks"),
+            (View::Threads, "Threads"),
         ] {
             let (rect, response) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::click());
             let active = model.view == view;
@@ -191,6 +198,7 @@ impl App {
                 View::Cpu => paint_chip_icon(ui, rect.center(), color),
                 View::Heap => paint_memory_icon(ui, rect.center(), color),
                 View::Waits => paint_lock_icon(ui, rect.center(), color),
+                View::Threads => paint_threads_icon(ui, rect.center(), color),
             }
             if response.on_hover_text(tip).clicked() {
                 self.send(Command::SetView(view));
@@ -470,6 +478,7 @@ impl App {
                     View::Cpu => self.cpu_table(ui, model),
                     View::Heap => self.heap_area(ui, model),
                     View::Waits => self.waits_area(ui, model),
+                    View::Threads => self.threads_area(ui, model),
                 }
             });
     }
@@ -485,6 +494,7 @@ impl App {
             (View::Cpu, "CPU"),
             (View::Heap, "Heap memory"),
             (View::Waits, "Waits"),
+            (View::Threads, "Threads"),
         ] {
             let galley =
                 ui.painter()
@@ -505,6 +515,7 @@ impl App {
                 View::Cpu => CPU,
                 View::Heap => HEAP,
                 View::Waits => WAIT,
+                View::Threads => THREAD,
             };
             painter.circle_filled(Pos2::new(rect.left() + 14.0, rect.center().y), 3.5, dot);
             painter.text(
@@ -767,6 +778,136 @@ impl App {
         }
     }
 
+    fn threads_area(&mut self, ui: &mut Ui, model: &Model) {
+        if model.selected.is_none() {
+            empty_note(ui, "Pick a process on the left to see its threads.");
+            return;
+        }
+        let recording = model.wait_pid.is_some() && model.wait_pid == model.selected;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("{} threads", model.thread_count))
+                    .size(18.0)
+                    .color(THREAD)
+                    .strong(),
+            );
+            ui.label(
+                RichText::new(format!("now, at most {} so far", model.thread_peak)).color(TEXT_DIM),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if recording {
+                    if ui.button("Stop recording").clicked() {
+                        self.send(Command::TrackWaits(false));
+                    }
+                } else if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Record running and waiting").color(TEXT_BRIGHT),
+                        )
+                        .fill(ACCENT),
+                    )
+                    .on_hover_text(
+                        "Records every context switch of this process, like the Waits view. \
+                         Costs the machine a few percent of CPU.",
+                    )
+                    .clicked()
+                {
+                    self.send(Command::TrackWaits(true));
+                }
+                ui.add_space(12.0);
+                if ui.selectable_label(self.thread_table, "Table").clicked() {
+                    self.thread_table = true;
+                }
+                if ui.selectable_label(!self.thread_table, "Map").clicked() {
+                    self.thread_table = false;
+                }
+            });
+        });
+        if let Some(error) = &model.wait_error {
+            ui.label(RichText::new(error).color(WARNING));
+        }
+        ui.add_space(6.0);
+        if !self.thread_table {
+            if model.thread_rows.is_empty() {
+                empty_note(ui, "No threads seen yet.");
+                return;
+            }
+            let selected = model
+                .row
+                .as_ref()
+                .filter(|key| key.module == "thread")
+                .and_then(|key| key.function.parse().ok());
+            let pid = model.selected.unwrap_or(0);
+            if let Some(tid) =
+                self.thread_map
+                    .show(ui, &model.thread_rows, &model.wake_links, selected)
+            {
+                self.send(Command::SelectRow(Some(RowKey {
+                    pid,
+                    function: tid.to_string(),
+                    module: "thread".to_string(),
+                })));
+            }
+            return;
+        }
+
+        let columns = [
+            Column::new("CPU %", 110.0, true),
+            Column::new("RUNNING", 90.0, true),
+            Column::new("WAITING", 90.0, true),
+            Column::new("WAITS", 70.0, true),
+            Column::new("THREAD", 0.0, false),
+            Column::new("STARTED IN", 260.0, false),
+            Column::new("STATE", 80.0, false),
+        ];
+        let max = model
+            .thread_rows
+            .iter()
+            .map(|row| row.cpu_percent)
+            .fold(1.0, f64::max);
+        let dash = |value: u64, text: String| {
+            if recording || value > 0 {
+                text
+            } else {
+                "-".to_string()
+            }
+        };
+        let rows: Vec<TableRow> = model
+            .thread_rows
+            .iter()
+            .map(|row| TableRow {
+                key: RowKey {
+                    pid: model.selected.unwrap_or(0),
+                    function: row.tid.to_string(),
+                    module: "thread".to_string(),
+                },
+                bar: Some((row.cpu_percent / max, THREAD)),
+                cells: vec![
+                    dash(row.stats.running, format!("{:.1}", row.cpu_percent)),
+                    dash(row.stats.running, duration_text(row.stats.running)),
+                    dash(row.stats.waiting, duration_text(row.stats.waiting)),
+                    dash(row.stats.waits, row.stats.waits.to_string()),
+                    row.label(),
+                    row.start.as_ref().map_or(String::new(), |start| {
+                        format!(
+                            "{}  {}",
+                            start.function,
+                            source_text(&start.file, start.line)
+                        )
+                    }),
+                    if row.alive { "running" } else { "exited" }.to_string(),
+                ],
+            })
+            .collect();
+        if rows.is_empty() {
+            empty_note(ui, "No threads seen yet.");
+            return;
+        }
+        if let Some(key) = table(ui, "threads", &columns, &rows, model.row.as_ref()) {
+            self.send(Command::SelectRow(Some(key)));
+        }
+    }
+
     fn waits_start_card(&self, ui: &mut Ui, model: &Model) {
         start_card(
             ui,
@@ -1004,6 +1145,21 @@ impl App {
                 unit: "%",
             };
             picked = picked.or(chart.show(ui, half, model, &mut self.drag_from));
+            if model.view == View::Threads {
+                let title = format!(
+                    "Threads  ·  {} now  ·  peak {}",
+                    model.thread_count, model.thread_peak
+                );
+                let series = [(&model.thread_history, THREAD)];
+                let chart = Chart {
+                    title: &title,
+                    series: &series,
+                    top: model.thread_history.iter().copied().fold(4.0, f32::max) * 1.25,
+                    unit: "",
+                };
+                picked = picked.or(chart.show(ui, half, model, &mut self.drag_from));
+                return;
+            }
             let (title, top) = match model.private_bytes {
                 Some(bytes) => (
                     format!("Memory  ·  {} private", megabytes(bytes)),
@@ -1162,6 +1318,7 @@ impl App {
             .show(ui, |ui| {
                 let tabs = match model.view {
                     View::Waits => ["WOKEN BY", "WAITING STACKS"],
+                    View::Threads => ["WOKEN BY", "WAKES"],
                     _ => ["CALL STACKS", "STACK FRAME"],
                 };
                 let active = usize::from(self.show_frame);
@@ -1169,6 +1326,10 @@ impl App {
                     self.show_frame = tab == 1;
                 }
                 match (model.view, self.show_frame) {
+                    (View::Threads, false) => {
+                        self.call_stacks(ui, model, &model.wakers, "Woken by")
+                    }
+                    (View::Threads, true) => self.call_stacks(ui, model, &model.paths, "Wakes"),
                     (View::Waits, false) => self.call_stacks(ui, model, &model.wakers, "Woken by"),
                     (View::Waits, true) => self.call_stacks(ui, model, &model.paths, "Path"),
                     (_, false) => self.call_stacks(ui, model, &model.paths, "Path"),
@@ -1658,6 +1819,17 @@ fn paint_lock_icon(ui: &Ui, center: Pos2, color: Color32) {
     }
     points.push(top + vec2(5.0, 2.0));
     painter.add(egui::Shape::line(points, Stroke::new(2.0, color)));
+}
+
+fn paint_threads_icon(ui: &Ui, center: Pos2, color: Color32) {
+    let painter = ui.painter();
+    for (index, (start, end)) in [(-9.0, 5.0), (-5.0, 9.0), (-9.0, 1.0)].iter().enumerate() {
+        let y = center.y - 6.0 + index as f32 * 6.0;
+        painter.line_segment(
+            [Pos2::new(center.x + start, y), Pos2::new(center.x + end, y)],
+            Stroke::new(2.5, color),
+        );
+    }
 }
 
 fn paint_memory_icon(ui: &Ui, center: Pos2, color: Color32) {

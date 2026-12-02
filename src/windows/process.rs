@@ -23,7 +23,7 @@ use windows_sys::Win32::System::Threading::{
 use super::symbols::from_wide;
 use crate::profile::name_matches;
 use crate::text::printable;
-use crate::ui::Memory;
+use crate::ui::{Memory, ThreadInfo};
 
 /// Closes a handle when it goes out of scope.
 struct Handle(HANDLE);
@@ -166,6 +166,86 @@ pub fn list() -> Vec<(u32, String)> {
         }
     }
     processes
+}
+
+/// The threads a process has now, with their names and start addresses.
+pub fn threads(pid: u32) -> Vec<ThreadInfo> {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+
+    let mut threads = Vec::new();
+    // SAFETY: plain Win32 calls; the snapshot handle is closed by `Handle`.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot.is_null() || snapshot as isize == -1 {
+            return threads;
+        }
+        let snapshot = Handle(snapshot);
+        let mut entry: THREADENTRY32 = mem::zeroed();
+        entry.dwSize = mem::size_of::<THREADENTRY32>() as u32;
+        let mut more = Thread32First(snapshot.0, &mut entry) != 0;
+        while more {
+            if entry.th32OwnerProcessID == pid {
+                threads.push(thread_info(entry.th32ThreadID));
+            }
+            more = Thread32Next(snapshot.0, &mut entry) != 0;
+        }
+    }
+    threads
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationThread(
+        thread: HANDLE,
+        class: u32,
+        information: *mut std::ffi::c_void,
+        length: u32,
+        returned: *mut u32,
+    ) -> i32;
+}
+
+/// `ThreadQuerySetWin32StartAddress`: the function the thread was started with.
+const THREAD_START_ADDRESS: u32 = 9;
+
+fn thread_info(tid: u32) -> ThreadInfo {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::System::Threading::{
+        GetThreadDescription, OpenThread, THREAD_QUERY_INFORMATION,
+    };
+
+    let mut info = ThreadInfo {
+        tid,
+        name: String::new(),
+        start_address: 0,
+    };
+    // SAFETY: the handle is checked and closed by `Handle`; the name
+    // buffer is freed with LocalFree as GetThreadDescription documents.
+    unsafe {
+        let handle = OpenThread(THREAD_QUERY_INFORMATION, 0, tid);
+        if handle.is_null() {
+            return info;
+        }
+        let handle = Handle(handle);
+        let mut name: *mut u16 = ptr::null_mut();
+        if GetThreadDescription(handle.0, &mut name) >= 0 && !name.is_null() {
+            let length = (0..).take_while(|&i| *name.add(i) != 0).count().min(256);
+            let wide = std::slice::from_raw_parts(name, length);
+            info.name = printable(&String::from_utf16_lossy(wide));
+            LocalFree(name.cast());
+        }
+        let mut start: usize = 0;
+        NtQueryInformationThread(
+            handle.0,
+            THREAD_START_ADDRESS,
+            (&mut start as *mut usize).cast(),
+            mem::size_of::<usize>() as u32,
+            ptr::null_mut(),
+        );
+        info.start_address = start as u64;
+    }
+    info
 }
 
 /// Starts this program again with the same arguments, asking Windows for

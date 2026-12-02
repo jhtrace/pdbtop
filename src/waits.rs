@@ -33,10 +33,12 @@ pub struct Stack {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Event {
-    /// `tid` stopped running to wait.
-    Blocked {
+    /// `tid` stopped running: to wait, or because another thread got
+    /// its CPU.
+    Stopped {
         time: u64,
         tid: u32,
+        waits: bool,
         stack: Option<Stack>,
     },
     /// `waker` made `tid` ready to run.
@@ -52,7 +54,7 @@ enum Event {
 impl Event {
     fn time(&self) -> u64 {
         match self {
-            Event::Blocked { time, .. }
+            Event::Stopped { time, .. }
             | Event::Readied { time, .. }
             | Event::Resumed { time, .. } => *time,
         }
@@ -90,10 +92,50 @@ impl WaitStats {
     }
 }
 
+/// What one thread of a watched process did.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ThreadStats {
+    pub pid: u32,
+    /// Time on a CPU.
+    pub running: u64,
+    /// Time stopped in a wait, and how many waits.
+    pub waiting: u64,
+    pub waits: u64,
+}
+
+impl ThreadStats {
+    fn merge(&mut self, other: &ThreadStats) {
+        self.pid = other.pid;
+        self.running += other.running;
+        self.waiting += other.waiting;
+        self.waits += other.waits;
+    }
+}
+
+/// A thread woke another one: (waking process, waking thread, woken thread).
+pub type WakeKey = (u32, u32, u32);
+
 /// Waits that ended during one refresh interval.
 #[derive(Default)]
 pub struct WaitTick {
     pub waits: HashMap<WaitKey, WaitStats>,
+    pub threads: HashMap<u32, ThreadStats>,
+    /// Which thread woke which, and the waiting that ended.
+    pub wakes: HashMap<WakeKey, WaitStats>,
+}
+
+impl WaitTick {
+    fn merge(&mut self, other: &WaitTick) {
+        for (key, stats) in &other.waits {
+            self.waits.entry(key.clone()).or_default().merge(stats);
+        }
+        for (tid, stats) in &other.threads {
+            self.threads.entry(*tid).or_default().merge(stats);
+        }
+        for (key, stats) in &other.wakes {
+            self.wakes.entry(*key).or_default().merge(stats);
+        }
+    }
 }
 
 struct Blocked {
@@ -116,6 +158,10 @@ pub struct WaitTracker {
     pending: Vec<Event>,
     newest: u64,
     blocked: HashMap<u32, Blocked>,
+    /// When each watched thread last got a CPU.
+    running_since: HashMap<u32, u64>,
+    /// The process of each watched thread.
+    thread_pids: HashMap<u32, u32>,
     tick: WaitTick,
 }
 
@@ -175,6 +221,7 @@ impl WaitTracker {
     pub fn stack(&mut self, time: u64, pid: u32, tid: u32, frames: &[u64]) {
         if self.watched.contains(&pid) {
             self.threads.insert(tid);
+            self.thread_pids.insert(tid, pid);
         }
         let slot = match &mut self.open {
             Some(Open::Switch {
@@ -234,10 +281,11 @@ impl WaitTracker {
                 old_stack,
                 new_stack,
             }) => {
-                if old_waits && self.threads.contains(&old) {
-                    self.push(Event::Blocked {
+                if self.threads.contains(&old) {
+                    self.push(Event::Stopped {
                         time,
                         tid: old,
+                        waits: old_waits,
                         stack: old_stack,
                     });
                 }
@@ -266,9 +314,25 @@ impl WaitTracker {
 
     fn apply(&mut self, event: Event) {
         match event {
-            Event::Blocked { time, tid, stack } => {
+            Event::Stopped {
+                time,
+                tid,
+                waits,
+                stack,
+            } => {
+                if let Some(since) = self.running_since.remove(&tid)
+                    && let Some(pid) = self.thread_pids.get(&tid)
+                {
+                    let thread = self.tick.threads.entry(tid).or_default();
+                    thread.pid = *pid;
+                    thread.running += time.saturating_sub(since);
+                }
+                if !waits {
+                    return;
+                }
                 if self.blocked.len() >= MAX_BLOCKED_THREADS {
                     self.blocked.clear();
+                    self.running_since.clear();
                 }
                 self.blocked.insert(
                     tid,
@@ -288,6 +352,7 @@ impl WaitTracker {
                 }
             }
             Event::Resumed { time, tid, stack } => {
+                self.running_since.insert(tid, time);
                 let Some(blocked) = self.blocked.remove(&tid) else {
                     return;
                 };
@@ -297,16 +362,28 @@ impl WaitTracker {
                 if !self.watched.contains(&stack.pid) {
                     return;
                 }
+                let duration = time.saturating_sub(blocked.since);
+                let thread = self.tick.threads.entry(tid).or_default();
+                thread.pid = stack.pid;
+                thread.waiting += duration;
+                thread.waits += 1;
+                // A waker with no user code is the kernel finishing I/O or
+                // a timer, on whatever thread it interrupted.
+                if let Some(waker) = &blocked.waker
+                    && waker.frames.iter().any(|a| !is_kernel(*a))
+                {
+                    self.tick
+                        .wakes
+                        .entry((waker.pid, waker.tid, tid))
+                        .or_default()
+                        .add(duration);
+                }
                 let key = WaitKey {
                     pid: stack.pid,
                     frames: stack.frames,
                     waker: blocked.waker.map(|w| (w.pid, w.frames)),
                 };
-                self.tick
-                    .waits
-                    .entry(key)
-                    .or_default()
-                    .add(time.saturating_sub(blocked.since));
+                self.tick.waits.entry(key).or_default().add(duration);
             }
         }
     }
@@ -335,13 +412,7 @@ impl WaitWindow {
     }
 
     pub fn push(&mut self, second: usize, tick: WaitTick) {
-        for (key, stats) in &tick.waits {
-            self.total
-                .waits
-                .entry(key.clone())
-                .or_default()
-                .merge(stats);
-        }
+        self.total.merge(&tick);
         self.total_seconds += 1;
         if self.history.len() == HISTORY_SECONDS {
             self.history.pop_front();
@@ -376,6 +447,14 @@ impl WaitWindow {
         }
     }
 
+    /// The seconds covered.
+    pub fn seconds(&self) -> usize {
+        match self.period {
+            Period::All => self.total_seconds,
+            _ => self.ticks().count(),
+        }
+    }
+
     fn ticks(&self) -> Box<dyn Iterator<Item = &WaitTick> + '_> {
         if self.period == Period::All {
             return Box::new(std::iter::once(&self.total));
@@ -391,6 +470,33 @@ impl WaitWindow {
 
     fn waits(&self) -> impl Iterator<Item = (&WaitKey, &WaitStats)> {
         self.ticks().flat_map(|tick| tick.waits.iter())
+    }
+
+    /// What each thread of process `pid` did.
+    pub fn threads(&self, pid: u32) -> HashMap<u32, ThreadStats> {
+        let mut threads: HashMap<u32, ThreadStats> = HashMap::new();
+        for tick in self.ticks() {
+            for (tid, stats) in &tick.threads {
+                if stats.pid == pid {
+                    threads.entry(*tid).or_default().merge(stats);
+                }
+            }
+        }
+        threads
+    }
+
+    /// Which thread woke which thread of process `pid`, and how much
+    /// waiting that ended.
+    pub fn wakes(&self, threads: &HashMap<u32, ThreadStats>) -> HashMap<WakeKey, WaitStats> {
+        let mut wakes: HashMap<WakeKey, WaitStats> = HashMap::new();
+        for tick in self.ticks() {
+            for (key, stats) in &tick.wakes {
+                if threads.contains_key(&key.2) {
+                    wakes.entry(*key).or_default().merge(stats);
+                }
+            }
+        }
+        wakes
     }
 }
 
@@ -822,6 +928,25 @@ mod tests {
         let wakers = wait_paths(&window, &rows[0], true, &mut FakeResolver, 5);
         assert_eq!(wakers.len(), 1);
         assert_eq!(wakers[0].frames[1].function, "release_here");
+    }
+
+    #[test]
+    fn counts_running_waiting_and_who_woke_whom() {
+        let mut tracker = WaitTracker::new(&[100]);
+        meet_thread(&mut tracker, 7, 100);
+        lock_wait(&mut tracker, SECOND);
+        // Thread 7 runs for 2 ms after the wait, then is preempted.
+        tracker.switched(SECOND + 7_000_000, 7, 0, false);
+        tracker.switched(10 * SECOND, 1, 2, false);
+        let mut window = WaitWindow::new(Period::All);
+        window.push(0, tracker.take_tick());
+
+        let threads = window.threads(100);
+        assert_eq!(threads[&7].waits, 1);
+        assert_eq!(threads[&7].waiting, 5_000_000);
+        assert_eq!(threads[&7].running, 2_000_000 + (SECOND - 1000));
+        let wakes = window.wakes(&threads);
+        assert_eq!(wakes[&(100, 8, 7)].count, 1);
     }
 
     #[test]

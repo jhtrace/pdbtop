@@ -1,0 +1,373 @@
+//! A 3D picture of the threads of one process. Each thread is a ball,
+//! bigger when it uses more CPU. A line joins two threads when one woke
+//! the other, and dots run along it from the waker to the woken thread,
+//! more and faster for more wakes. The picture turns slowly; drag to turn
+//! it by hand, click a ball to pick that thread.
+//!
+//! Everything is drawn with the plain 2D painter, so it runs fine on a
+//! machine without a graphics card.
+
+use std::collections::HashMap;
+
+use eframe::egui::{Align2, Color32, FontId, Pos2, Sense, Stroke, Ui, vec2};
+
+use super::theme::*;
+use super::worker::{ThreadRow, WakeLink};
+use crate::waits::duration_text;
+
+type Vec3 = [f32; 3];
+
+fn add(a: Vec3, b: Vec3) -> Vec3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn sub(a: Vec3, b: Vec3) -> Vec3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn scale(a: Vec3, s: f32) -> Vec3 {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn length(a: Vec3) -> f32 {
+    (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+}
+
+/// Turns per second while nobody drags.
+const SPIN: f32 = 0.12;
+/// Distance two linked threads settle at.
+const LINK_LENGTH: f32 = 1.2;
+/// Milliseconds between frames while the window has focus.
+const FRAME: u64 = 80;
+/// Most threads drawn; a process with more shows its busiest ones.
+const MAX_NODES: usize = 300;
+
+struct Node {
+    position: Vec3,
+    velocity: Vec3,
+}
+
+/// One ball in the picture, for this frame.
+struct Ball {
+    tid: u32,
+    label: String,
+    /// 0 for a thread of another process.
+    cpu_percent: f64,
+    color: Color32,
+    row: Option<usize>,
+}
+
+#[derive(Default)]
+pub struct ThreadMap {
+    nodes: HashMap<u32, Node>,
+    yaw: f32,
+    pitch: f32,
+}
+
+impl ThreadMap {
+    /// Draws the map in the rest of `ui`. Returns the thread clicked.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        rows: &[ThreadRow],
+        links: &[WakeLink],
+        selected: Option<u32>,
+    ) -> Option<u32> {
+        let size = ui.available_size().max(vec2(200.0, 200.0));
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 4.0, SIDE);
+
+        let balls = balls(rows, links);
+        let links: Vec<&WakeLink> = links
+            .iter()
+            .filter(|l| balls.iter().any(|b| b.tid == l.from))
+            .filter(|l| balls.iter().any(|b| b.tid == l.to))
+            .collect();
+        self.nodes
+            .retain(|tid, _| balls.iter().any(|b| b.tid == *tid));
+        for ball in &balls {
+            self.nodes.entry(ball.tid).or_insert_with(|| Node {
+                position: seed(ball.tid),
+                velocity: [0.0; 3],
+            });
+        }
+        self.settle(&links);
+
+        let dt = ui.input(|i| i.stable_dt).min(0.1);
+        if response.dragged() {
+            let delta = response.drag_delta();
+            self.yaw += delta.x * 0.01;
+            self.pitch = (self.pitch + delta.y * 0.01).clamp(-1.4, 1.4);
+        } else {
+            self.yaw += SPIN * dt;
+        }
+        let time = ui.input(|i| i.time) as f32;
+
+        // Fit the layout into the rectangle.
+        let radius = self
+            .nodes
+            .values()
+            .map(|n| length(n.position))
+            .fold(1.0, f32::max);
+        let camera = Camera {
+            center: rect.center(),
+            zoom: rect.width().min(rect.height()) * 0.42 / radius,
+            distance: radius * 3.0,
+            yaw: self.yaw,
+            pitch: self.pitch,
+        };
+        let place = |tid: u32| camera.project(self.nodes[&tid].position);
+
+        for link in &links {
+            let (from, near_from) = place(link.from);
+            let (to, near_to) = place(link.to);
+            let near = (near_from + near_to) / 2.0;
+            let width = 0.6 + (link.stats.total as f32 / 1e6).max(1.0).log10() * 0.4;
+            painter.line_segment(
+                [from, to],
+                Stroke::new(width, WAIT.gamma_multiply(0.15 + 0.35 * near)),
+            );
+            // Dots run from the waker to the thread it woke.
+            let dots = (link.stats.count as f32).log10().clamp(0.0, 3.0) as usize + 1;
+            let speed = 0.15 + 0.1 * (link.stats.count as f32).log10().clamp(0.0, 4.0);
+            let start = self.nodes[&link.from].position;
+            let end = self.nodes[&link.to].position;
+            for index in 0..dots {
+                let t = (time * speed + index as f32 / dots as f32).fract();
+                let (dot, near) = camera.project(add(start, scale(sub(end, start), t)));
+                painter.circle_filled(dot, 1.5 + near, WAIT.gamma_multiply(0.5 + 0.5 * near));
+            }
+        }
+
+        let max_cpu = balls.iter().map(|b| b.cpu_percent).fold(1.0, f64::max);
+        let mut order: Vec<(f32, Pos2, &Ball)> = balls
+            .iter()
+            .map(|ball| {
+                let (at, near) = place(ball.tid);
+                (near, at, ball)
+            })
+            .collect();
+        order.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        let pointer = response.hover_pos();
+        let mut hovered: Option<&Ball> = None;
+        let busiest = busiest(&balls, 8);
+        for (near, at, ball) in order.iter().copied() {
+            let size = 4.0 + 10.0 * (ball.cpu_percent / max_cpu).sqrt() as f32;
+            let size = size * (0.7 + 0.5 * near);
+            let color = ball.color.gamma_multiply(0.45 + 0.55 * near);
+            painter.circle_filled(at, size * 2.4, color.gamma_multiply(0.06));
+            painter.circle_filled(at, size * 1.6, color.gamma_multiply(0.14));
+            painter.circle_filled(at, size, color);
+            painter.circle_filled(
+                at - vec2(size, size) * 0.3,
+                size * 0.35,
+                Color32::from_white_alpha(60),
+            );
+            if selected == Some(ball.tid) {
+                painter.circle_stroke(at, size + 4.0, Stroke::new(1.5, ACCENT));
+            }
+            if pointer.is_some_and(|p| p.distance(at) < size + 4.0) {
+                hovered = Some(ball);
+            }
+            if busiest.contains(&ball.tid) || selected == Some(ball.tid) {
+                painter.text(
+                    at + vec2(size + 6.0, 0.0),
+                    Align2::LEFT_CENTER,
+                    &ball.label,
+                    FontId::proportional(11.5),
+                    TEXT.gamma_multiply(0.5 + 0.5 * near),
+                );
+            }
+        }
+
+        if links.is_empty() {
+            painter.text(
+                rect.left_bottom() + vec2(12.0, -12.0),
+                Align2::LEFT_BOTTOM,
+                "Record running and waiting to see which thread wakes which.",
+                FontId::proportional(12.0),
+                TEXT_FAINT,
+            );
+        } else {
+            painter.text(
+                rect.left_bottom() + vec2(12.0, -12.0),
+                Align2::LEFT_BOTTOM,
+                "Dots run from the thread that woke to the thread it woke. Drag to turn.",
+                FontId::proportional(12.0),
+                TEXT_FAINT,
+            );
+        }
+
+        let mut clicked = None;
+        if let Some(ball) = hovered {
+            let row = ball.row.map(|index| &rows[index]);
+            let woke: u64 = links
+                .iter()
+                .filter(|l| l.from == ball.tid)
+                .map(|l| l.stats.count)
+                .sum();
+            let woken: u64 = links
+                .iter()
+                .filter(|l| l.to == ball.tid)
+                .map(|l| l.stats.count)
+                .sum();
+            let mut text = ball.label.clone();
+            if let Some(row) = row {
+                text += &format!(
+                    "\nCPU {:.1}%  ·  running {}  ·  waiting {}",
+                    row.cpu_percent,
+                    duration_text(row.stats.running),
+                    duration_text(row.stats.waiting)
+                );
+            }
+            text += &format!("\nwoke others {woke} times  ·  woken {woken} times");
+            response.clone().on_hover_text_at_pointer(text);
+            if response.clicked() && row.is_some() {
+                clicked = Some(ball.tid);
+            }
+        }
+
+        // Twelve frames a second is smooth enough for slow motion and keeps
+        // software drawing (no graphics card) cheap. In the background the
+        // picture only follows the data.
+        let focused = ui.input(|i| i.focused);
+        let frame = if focused { FRAME } else { 1000 };
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(frame));
+        clicked
+    }
+
+    /// One step of a spring layout: every two threads push each other
+    /// away, linked threads pull together, everything drifts to the middle.
+    fn settle(&mut self, links: &[&WakeLink]) {
+        let tids: Vec<u32> = self.nodes.keys().copied().collect();
+        let mut forces: HashMap<u32, Vec3> = tids.iter().map(|tid| (*tid, [0.0; 3])).collect();
+        for (i, a) in tids.iter().enumerate() {
+            for b in &tids[i + 1..] {
+                let apart = sub(self.nodes[a].position, self.nodes[b].position);
+                let distance = length(apart).max(0.05);
+                let push = scale(apart, 0.08 / (distance * distance * distance));
+                forces.insert(*a, add(forces[a], push));
+                forces.insert(*b, sub(forces[b], push));
+            }
+        }
+        for link in links {
+            if link.from == link.to {
+                continue;
+            }
+            let apart = sub(
+                self.nodes[&link.to].position,
+                self.nodes[&link.from].position,
+            );
+            let distance = length(apart).max(0.05);
+            let pull = scale(apart, 0.05 * (distance - LINK_LENGTH) / distance);
+            forces.insert(link.from, add(forces[&link.from], pull));
+            forces.insert(link.to, sub(forces[&link.to], pull));
+        }
+        for (tid, node) in &mut self.nodes {
+            let force = sub(forces[tid], scale(node.position, 0.02));
+            node.velocity = scale(add(node.velocity, force), 0.8);
+            let speed = length(node.velocity);
+            if speed > 0.2 {
+                node.velocity = scale(node.velocity, 0.2 / speed);
+            }
+            node.position = add(node.position, node.velocity);
+        }
+    }
+}
+
+struct Camera {
+    center: Pos2,
+    zoom: f32,
+    distance: f32,
+    yaw: f32,
+    pitch: f32,
+}
+
+impl Camera {
+    /// The point on screen, and how near it is: 1 in front, 0 at the back.
+    fn project(&self, point: Vec3) -> (Pos2, f32) {
+        let [x, y, z] = point;
+        let (sin, cos) = self.yaw.sin_cos();
+        let (x, z) = (x * cos + z * sin, z * cos - x * sin);
+        let (sin, cos) = self.pitch.sin_cos();
+        let (y, z) = (y * cos - z * sin, y * sin + z * cos);
+        let perspective = self.distance / (self.distance + z);
+        let at = self.center + vec2(x, y) * self.zoom * perspective;
+        let near = (0.5 - z / (self.distance * 0.66)).clamp(0.0, 1.0);
+        (at, near)
+    }
+}
+
+/// The threads to draw: the process's own, then threads of other
+/// processes that woke them.
+fn balls(rows: &[ThreadRow], links: &[WakeLink]) -> Vec<Ball> {
+    let mut balls: Vec<Ball> = rows
+        .iter()
+        .take(MAX_NODES)
+        .enumerate()
+        .map(|(index, row)| Ball {
+            tid: row.tid,
+            label: row.label(),
+            cpu_percent: row.cpu_percent,
+            color: if row.alive { THREAD } else { TEXT_FAINT },
+            row: Some(index),
+        })
+        .collect();
+    for link in links {
+        if balls.len() >= MAX_NODES {
+            break;
+        }
+        if !balls.iter().any(|b| b.tid == link.from) {
+            balls.push(Ball {
+                tid: link.from,
+                label: format!("{} (process {})", link.from, link.from_pid),
+                cpu_percent: 0.0,
+                color: WAIT,
+                row: None,
+            });
+        }
+    }
+    balls
+}
+
+fn busiest(balls: &[Ball], count: usize) -> Vec<u32> {
+    let mut by_cpu: Vec<&Ball> = balls.iter().filter(|b| b.row.is_some()).collect();
+    by_cpu.sort_by(|a, b| b.cpu_percent.total_cmp(&a.cpu_percent));
+    by_cpu.iter().take(count).map(|b| b.tid).collect()
+}
+
+/// A starting place that depends only on the thread id, so the picture
+/// comes out the same each time.
+fn seed(tid: u32) -> Vec3 {
+    let hash = tid.wrapping_mul(2_654_435_761);
+    let part = |shift: u32| ((hash >> shift) & 0xff) as f32 / 255.0 - 0.5;
+    [part(0) * 2.0, part(8) * 2.0, part(16) * 2.0]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camera_puts_the_middle_in_the_middle() {
+        let camera = Camera {
+            center: Pos2::new(100.0, 50.0),
+            zoom: 10.0,
+            distance: 3.0,
+            yaw: 0.7,
+            pitch: 0.3,
+        };
+        let (at, near) = camera.project([0.0; 3]);
+        assert_eq!(at, Pos2::new(100.0, 50.0));
+        assert!(near > 0.0 && near < 1.0);
+    }
+
+    #[test]
+    fn seeds_are_spread_out() {
+        assert_ne!(seed(1), seed(2));
+        assert!(seed(1234).iter().all(|v| v.abs() <= 1.0));
+    }
+}

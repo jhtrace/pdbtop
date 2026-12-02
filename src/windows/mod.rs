@@ -12,7 +12,7 @@ use std::collections::HashMap;
 
 use crate::memory::HeapSnapshot;
 use crate::profile::{Filter, Location, Resolver, StackFrame, Tick};
-use crate::ui::{Memory, System};
+use crate::ui::{Memory, System, ThreadInfo};
 use crate::waits::WaitTick;
 
 pub use process::{is_elevated, open_own_console, restart_elevated, use_parent_console};
@@ -130,6 +130,10 @@ impl System for WindowsSystem {
 
     fn stop_waits(&mut self) {
         self.waits = None;
+    }
+
+    fn threads(&mut self, pid: u32) -> Vec<ThreadInfo> {
+        process::threads(pid)
     }
 
     fn take_waits(&mut self) -> Option<WaitTick> {

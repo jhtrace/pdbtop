@@ -21,7 +21,10 @@ use crate::profile::{
 };
 use crate::source::{self, SourceLine, SourceMap};
 use crate::ui::System;
-use crate::waits::{WaitPath, WaitRow, WaitWindow, build_wait_report, duration_text, wait_paths};
+use crate::waits::{
+    ThreadStats, WaitPath, WaitRow, WaitStats, WaitWindow, build_wait_report, duration_text,
+    wait_paths,
+};
 
 const REFRESH: Duration = Duration::from_secs(1);
 const CALL_PATHS_SHOWN: usize = 8;
@@ -48,6 +51,7 @@ pub enum View {
     Cpu,
     Heap,
     Waits,
+    Threads,
 }
 
 /// Identifies a table row across refreshes.
@@ -78,6 +82,40 @@ pub struct ProcessRow {
     pub pid: u32,
     pub name: String,
     pub cpu_percent: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ThreadRow {
+    pub tid: u32,
+    /// The name the program gave it, or empty.
+    pub name: String,
+    /// The function it was started with.
+    pub start: Option<Location>,
+    /// Still running now.
+    pub alive: bool,
+    pub stats: ThreadStats,
+    /// Share of one CPU over the time covered.
+    pub cpu_percent: f64,
+}
+
+impl ThreadRow {
+    /// "1234 parser" or "1234 Worker::Run".
+    pub fn label(&self) -> String {
+        match (&self.name, &self.start) {
+            (name, _) if !name.is_empty() => format!("{} {name}", self.tid),
+            (_, Some(start)) => format!("{} {}", self.tid, start.function),
+            _ => self.tid.to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct WakeLink {
+    /// The process of the waking thread.
+    pub from_pid: u32,
+    pub from: u32,
+    pub to: u32,
+    pub stats: WaitStats,
 }
 
 #[derive(Clone)]
@@ -134,6 +172,14 @@ pub struct Model {
     /// For the selected wait: the code that woke it, most waiting first.
     pub wakers: Vec<PathView>,
 
+    /// Threads of the selected process, now and over time.
+    pub thread_rows: Vec<ThreadRow>,
+    pub thread_count: usize,
+    pub thread_peak: usize,
+    pub thread_history: VecDeque<f32>,
+    /// Which thread woke which, for the threads of the recorded process.
+    pub wake_links: Vec<WakeLink>,
+
     pub row: Option<RowKey>,
     pub paths: Vec<PathView>,
     pub frame: Option<Location>,
@@ -171,6 +217,8 @@ pub fn spawn(
             settings,
             frame_for: None,
             names: HashMap::new(),
+            thread_names: HashMap::new(),
+            alive: Default::default(),
         };
         worker.run(start, commands);
     })
@@ -190,6 +238,10 @@ struct Worker {
     source_map: SourceMap,
     /// The model being built; copied out on publish.
     state: Model,
+    /// Name and start function of each thread seen, by thread id.
+    thread_names: HashMap<u32, (String, Option<Location>)>,
+    /// Threads of the selected process alive at the last look.
+    alive: std::collections::HashSet<u32>,
     /// Name of each process id seen, to notice when an id is reused.
     names: HashMap<u32, String>,
     /// Which row and address `state.stack_frame` belongs to.
@@ -266,6 +318,8 @@ impl Worker {
         match command {
             Command::SelectProcess(pid) => {
                 state.selected = pid;
+                state.thread_history.clear();
+                state.thread_peak = 0;
                 state.row = None;
                 state.frame = None;
                 state.process_history.clear();
@@ -365,6 +419,11 @@ impl Worker {
                 memory.private_bytes as f32 / (1024.0 * 1024.0)
             });
             push_limited(&mut self.state.memory_history, megabytes);
+            self.update_threads(pid, system);
+            push_limited(
+                &mut self.state.thread_history,
+                self.state.thread_count as f32,
+            );
         }
     }
 
@@ -413,6 +472,8 @@ impl Worker {
             None => Vec::new(),
         };
 
+        self.build_thread_rows();
+
         // Call stacks and source for the selected row.
         let mut paths = Vec::new();
         let mut wakers = Vec::new();
@@ -453,6 +514,42 @@ impl Worker {
                             .collect();
                     }
                 }
+                View::Threads => {
+                    if let Some(row) = self
+                        .state
+                        .thread_rows
+                        .iter()
+                        .find(|r| key.function == r.tid.to_string())
+                    {
+                        if let Some(start) = &row.start {
+                            hot = Some((start.file.clone(), start.line));
+                        }
+                        let rows = &self.state.thread_rows;
+                        let link_view = |tid: u32, stats: &WaitStats| {
+                            let other = rows.iter().find(|r| r.tid == tid);
+                            PathView {
+                                amount: format!(
+                                    "thread {}: {} over {} waits",
+                                    other.map_or(tid.to_string(), ThreadRow::label),
+                                    duration_text(stats.total),
+                                    stats.count
+                                ),
+                                frames: other.and_then(|r| r.start.clone()).into_iter().collect(),
+                            }
+                        };
+                        let links = &self.state.wake_links;
+                        wakers = links
+                            .iter()
+                            .filter(|l| l.to == row.tid)
+                            .map(|l| link_view(l.from, &l.stats))
+                            .collect();
+                        paths = links
+                            .iter()
+                            .filter(|l| l.from == row.tid)
+                            .map(|l| link_view(l.to, &l.stats))
+                            .collect();
+                    }
+                }
                 View::Waits => {
                     if let Some(row) = self
                         .state
@@ -488,6 +585,73 @@ impl Worker {
         }
         self.state.source = hot.map(|(file, line)| self.read_source(file, line));
         self.publish();
+    }
+
+    /// Counts the threads the process has now and learns their names.
+    fn update_threads(&mut self, pid: u32, system: &mut dyn System) {
+        let threads = system.threads(pid);
+        self.state.thread_count = threads.len();
+        self.state.thread_peak = self.state.thread_peak.max(threads.len());
+        if self.thread_names.len() > 100_000 {
+            self.thread_names.clear();
+        }
+        self.alive = threads.iter().map(|t| t.tid).collect();
+        for thread in threads {
+            self.thread_names.entry(thread.tid).or_insert_with(|| {
+                let start =
+                    (thread.start_address != 0).then(|| system.locate(pid, thread.start_address));
+                (thread.name, start)
+            });
+        }
+    }
+
+    /// Every thread seen in the selected process: the ones alive now, and
+    /// the ones that ran or waited while waits were recorded.
+    fn build_thread_rows(&mut self) {
+        let Some(pid) = self.state.selected else {
+            self.state.thread_rows.clear();
+            self.state.wake_links.clear();
+            return;
+        };
+        let stats = self.wait_window.threads(pid);
+        let seconds = self.wait_window.seconds().max(1) as f64;
+        let mut tids: Vec<u32> = self.alive.iter().copied().collect();
+        tids.extend(stats.keys().filter(|tid| !self.alive.contains(tid)));
+        let mut rows: Vec<ThreadRow> = tids
+            .into_iter()
+            .map(|tid| {
+                let (name, start) = self.thread_names.get(&tid).cloned().unwrap_or_default();
+                let stats = stats.get(&tid).copied().unwrap_or_default();
+                ThreadRow {
+                    tid,
+                    name,
+                    start,
+                    alive: self.alive.contains(&tid),
+                    cpu_percent: stats.running as f64 / 1e9 / seconds * 100.0,
+                    stats,
+                }
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            (b.stats.running + b.stats.waiting)
+                .cmp(&(a.stats.running + a.stats.waiting))
+                .then(a.tid.cmp(&b.tid))
+        });
+        self.state.thread_rows = rows;
+
+        let mut links: Vec<WakeLink> = self
+            .wait_window
+            .wakes(&stats)
+            .into_iter()
+            .map(|((from_pid, from, to), stats)| WakeLink {
+                from_pid,
+                from,
+                to,
+                stats,
+            })
+            .collect();
+        links.sort_by_key(|link| std::cmp::Reverse(link.stats.total));
+        self.state.wake_links = links;
     }
 
     /// A process id that now belongs to a program with another name was

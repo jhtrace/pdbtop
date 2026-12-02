@@ -126,6 +126,44 @@ What to keep in mind:
   allocators that do not use the heap is not counted.
 - At most 8 processes can be watched at once.
 
+## Waits: where threads stop, and who holds them up
+
+```
+pdbtop --name myapp --waits --seconds 10
+```
+
+The Waits tab (or `--waits`) records every time a thread of the chosen
+process stops to wait: on a lock, a condition variable, a sleep, or the
+disk. Each row is the function that waited, with the total time, the
+number of waits and the longest one. Pick a row to see who woke it. For a
+lock that is the code that released it, which is the code that held it:
+
+```
+    WAITED   COUNT    LONGEST  KIND     FUNCTION        SOURCE         MODULE
+    5.14 s    1245     5.4 ms  lock     wait_for_lock   busy.cpp:70    busy.exe
+
+Most waiting: wait_for_lock in busy.exe
+
+  woken by busy.exe (5120): 5.14 s over 1245 waits
+    _Mtx_unlock                                        mutex.cpp
+    hold_lock                                          busy.cpp:65
+```
+
+A wait that nothing in a program ended, such as a timer or finished I/O,
+shows as woken by the kernel. Windows takes a call stack on every context
+switch while this records, which costs the machine a few percent of CPU.
+
+## Threads
+
+The Threads tab shows how many threads the process has now and the most
+it has had, with a chart over time. While waits are recorded it also shows
+how long each thread ran and waited, and which thread woke which. The Map
+view draws this as a slowly turning 3D picture: a ball per thread, bigger
+for more CPU, with dots running from the thread that woke to the one it
+woke. Drag to turn it and click a ball to see that thread's details.
+What the threads pass to each other is not visible to a profiler; the map
+shows who hands work to whom.
+
 ## Symbols
 
 pdbtop uses DbgHelp, so it looks for PDBs where Visual Studio does: the

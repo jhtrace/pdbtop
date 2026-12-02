@@ -4,8 +4,8 @@
 use crate::events::HeapEvent;
 use crate::memory::{HeapLedger, HeapSnapshot};
 use crate::profile::{Location, Resolver, StackFrame, Tick, Variable};
-use crate::ui::{Memory, System};
-use crate::waits::{WaitKey, WaitStats, WaitTick};
+use crate::ui::{Memory, System, ThreadInfo};
+use crate::waits::{ThreadStats, WaitKey, WaitStats, WaitTick};
 
 const DEMO_PID: u32 = 4242;
 const SAMPLES_PER_SECOND: u64 = 8 * 1000;
@@ -245,6 +245,24 @@ impl System for DemoSystem {
         self.waits = false;
     }
 
+    fn threads(&mut self, pid: u32) -> Vec<ThreadInfo> {
+        if pid != DEMO_PID {
+            return Vec::new();
+        }
+        let thread = |tid, name: &str, start_address| ThreadInfo {
+            tid,
+            name: name.to_string(),
+            start_address,
+        };
+        let mut threads = vec![thread(4301, "", 0x5000), thread(4306, "logger", 0xF000)];
+        threads.extend((4302..4306).map(|tid| thread(tid, "worker", 0xD000)));
+        // A short-lived helper comes and goes, so the count moves.
+        if self.second % 7 < 3 {
+            threads.push(thread(4307, "", 0x4000));
+        }
+        threads
+    }
+
     /// Workers wait for the queue, the scanner waits for the cache lock
     /// that inserts hold, and the logger waits for the disk.
     fn take_waits(&mut self) -> Option<WaitTick> {
@@ -277,6 +295,34 @@ impl System for DemoSystem {
             ),
         ];
         let mut tick = WaitTick::default();
+        // main (4301) runs the scanner and feeds four workers; one logger.
+        let ms = |value: u64| value * 1_000_000;
+        let thread = |running, waiting, waits| ThreadStats {
+            pid: DEMO_PID,
+            running: ms(running),
+            waiting: ms(waiting),
+            waits,
+        };
+        tick.threads.insert(4301, thread(640, 330, 120));
+        for (index, tid) in (4302..4306).enumerate() {
+            let busy = 90 + index as u64 * 25 + wave * 3;
+            tick.threads.insert(tid, thread(busy, 1000 - busy, 225));
+            let pushed = WaitStats {
+                count: 200,
+                total: ms(500 - busy / 2),
+                longest: ms(9),
+            };
+            tick.wakes.insert((DEMO_PID, 4301, tid), pushed);
+            tick.wakes.insert(
+                (DEMO_PID, tid, 4301),
+                WaitStats {
+                    count: 30,
+                    total: ms(80 + index as u64 * 10),
+                    longest: ms(14),
+                },
+            );
+        }
+        tick.threads.insert(4306, thread(20, 980, 40));
         for (frames, waker, count, total, longest) in waits {
             tick.waits.insert(
                 WaitKey {
