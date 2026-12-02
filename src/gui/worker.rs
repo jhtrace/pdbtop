@@ -1,0 +1,447 @@
+//! The thread that owns the profiler.
+//!
+//! Symbol lookups can take seconds the first time a big PDB loads, so they
+//! never run on the window's thread. The window sends commands; once a
+//! second, and after every command, this thread publishes a fresh `Model`.
+//! DbgHelp is not thread safe, so it is only ever used from here.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+
+use crate::folders;
+use crate::memory::{HeapRow, build_heap_report, heap_call_paths};
+use crate::profile::{CallPath, Filter, Location, Row, Window, build_report, call_paths};
+use crate::source::{self, SourceLine, SourceMap};
+use crate::ui::System;
+
+const REFRESH: Duration = Duration::from_secs(1);
+const HISTORY: usize = 120;
+const CALL_PATHS_SHOWN: usize = 8;
+const SOURCE_CONTEXT: u32 = 60;
+
+/// Creates the profiler on the worker thread, given the PDB folders.
+pub type Start = Box<dyn FnOnce(&[String]) -> Result<Box<dyn System>, String> + Send>;
+
+/// What the command line asked for; everything can be changed later in
+/// the window.
+pub struct Settings {
+    pub pid: Option<u32>,
+    pub name: Option<String>,
+    pub symbol_folders: Vec<PathBuf>,
+    pub source_folders: Vec<PathBuf>,
+    pub source_maps: Vec<String>,
+    pub window_seconds: usize,
+    pub heap: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum View {
+    #[default]
+    Cpu,
+    Heap,
+}
+
+/// Identifies a table row across refreshes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowKey {
+    pub pid: u32,
+    pub function: String,
+    pub module: String,
+}
+
+pub enum Command {
+    SelectProcess(Option<u32>),
+    SelectRow(Option<RowKey>),
+    ShowFrame(Location),
+    SetView(View),
+    SetSymbolFolders(Vec<PathBuf>),
+    SetSourceFolders(Vec<PathBuf>),
+    TrackHeap(bool),
+    Pause(bool),
+}
+
+#[derive(Clone)]
+pub struct ProcessRow {
+    pub pid: u32,
+    pub name: String,
+    pub cpu_percent: f64,
+}
+
+#[derive(Clone)]
+pub struct PathView {
+    pub amount: String,
+    pub frames: Vec<Location>,
+}
+
+#[derive(Clone)]
+pub struct SourceView {
+    pub path: String,
+    pub line: u32,
+    pub lines: Result<Vec<SourceLine>, String>,
+}
+
+#[derive(Clone, Default)]
+pub struct Model {
+    pub started: bool,
+    pub error: Option<String>,
+    pub paused: bool,
+    pub view: View,
+
+    pub busy_percent: f64,
+    pub window_seconds: usize,
+    /// Whole machine CPU %, oldest first, one point a second.
+    pub busy_history: VecDeque<f32>,
+    /// CPU % of the selected process.
+    pub process_history: VecDeque<f32>,
+    /// Private bytes of the selected process, in MB.
+    pub memory_history: VecDeque<f32>,
+
+    pub processes: Vec<ProcessRow>,
+    pub selected: Option<u32>,
+    pub selected_name: Option<String>,
+    pub private_bytes: Option<u64>,
+
+    pub cpu_rows: Vec<Row>,
+    pub heap_rows: Vec<HeapRow>,
+    /// The process whose heap is being recorded.
+    pub heap_pid: Option<u32>,
+    pub heap_held: u64,
+    pub heap_dropped: u64,
+    pub heap_error: Option<String>,
+
+    pub row: Option<RowKey>,
+    pub paths: Vec<PathView>,
+    pub frame: Option<Location>,
+    pub source: Option<SourceView>,
+
+    pub symbol_folders: Vec<PathBuf>,
+    pub source_folders: Vec<PathBuf>,
+}
+
+pub fn spawn(
+    start: Start,
+    settings: Settings,
+    model: Arc<Mutex<Model>>,
+    commands: Receiver<Command>,
+    ctx: egui::Context,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut worker = Worker {
+            model,
+            ctx,
+            window: Window::new(settings.window_seconds),
+            source_map: SourceMap::new(&settings.source_maps, settings.source_folders.clone())
+                .unwrap_or_default(),
+            state: Model {
+                window_seconds: settings.window_seconds,
+                symbol_folders: settings.symbol_folders.clone(),
+                source_folders: settings.source_folders.clone(),
+                view: if settings.heap { View::Heap } else { View::Cpu },
+                ..Model::default()
+            },
+            settings,
+        };
+        worker.run(start, commands);
+    })
+}
+
+struct Worker {
+    model: Arc<Mutex<Model>>,
+    ctx: egui::Context,
+    window: Window,
+    source_map: SourceMap,
+    /// The model being built; copied out on publish.
+    state: Model,
+    settings: Settings,
+}
+
+impl Worker {
+    fn run(&mut self, start: Start, commands: Receiver<Command>) {
+        let folders = pdb_folder_list(&self.state.symbol_folders);
+        let mut system = match start(&folders) {
+            Ok(system) => system,
+            Err(error) => {
+                self.state.error = Some(error);
+                self.publish();
+                return;
+            }
+        };
+        self.state.started = true;
+        self.pick_first_process(system.as_mut());
+        self.refresh(system.as_mut());
+
+        loop {
+            let deadline = Instant::now() + REFRESH;
+            loop {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                match commands.recv_timeout(wait) {
+                    Ok(command) => {
+                        self.apply(command, system.as_mut());
+                        self.refresh(system.as_mut());
+                    }
+                    Err(RecvTimeoutError::Timeout) => break,
+                    // The window closed.
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            }
+            let tick = system.take_tick();
+            if !self.state.paused {
+                self.record_history(&tick, system.as_mut());
+                self.window.push(tick);
+                self.refresh(system.as_mut());
+            }
+        }
+    }
+
+    /// Applies `--pid`/`--name` from the command line, and `--heap`.
+    fn pick_first_process(&mut self, system: &mut dyn System) {
+        let pid = self.settings.pid.or_else(|| {
+            let name = self.settings.name.as_deref()?;
+            system
+                .processes()
+                .into_iter()
+                .find(|(_, process)| crate::profile::name_matches(process, name))
+                .map(|(pid, _)| pid)
+        });
+        self.state.selected = pid;
+        if self.settings.heap && pid.is_some() {
+            self.apply(Command::TrackHeap(true), system);
+        }
+    }
+
+    fn apply(&mut self, command: Command, system: &mut dyn System) {
+        let state = &mut self.state;
+        match command {
+            Command::SelectProcess(pid) => {
+                state.selected = pid;
+                state.row = None;
+                state.frame = None;
+                state.process_history.clear();
+                state.memory_history.clear();
+            }
+            Command::SelectRow(row) => {
+                state.row = row;
+                state.frame = None;
+            }
+            Command::ShowFrame(location) => state.frame = Some(location),
+            Command::SetView(view) => {
+                state.view = view;
+                state.row = None;
+                state.frame = None;
+            }
+            Command::SetSymbolFolders(folders) => {
+                system.set_symbol_folders(&pdb_folder_list(&folders));
+                state.symbol_folders = folders;
+            }
+            Command::SetSourceFolders(folders) => {
+                self.source_map =
+                    SourceMap::new(&self.settings.source_maps, folders.clone()).unwrap_or_default();
+                state.source_folders = folders;
+            }
+            Command::TrackHeap(on) => {
+                state.heap_error = None;
+                state.heap_pid = None;
+                system.stop_heap();
+                if on && let Some(pid) = state.selected {
+                    match system.start_heap(&[pid]) {
+                        Ok(()) => state.heap_pid = Some(pid),
+                        Err(error) => state.heap_error = Some(error),
+                    }
+                }
+            }
+            Command::Pause(paused) => state.paused = paused,
+        }
+    }
+
+    fn record_history(&mut self, tick: &crate::profile::Tick, system: &mut dyn System) {
+        let busy = percent(
+            tick.samples - tick.idle_samples.min(tick.samples),
+            tick.samples,
+        );
+        push_limited(&mut self.state.busy_history, busy as f32);
+
+        if let Some(pid) = self.state.selected {
+            let process: u64 = tick
+                .stacks
+                .iter()
+                .filter(|((stack_pid, _), _)| *stack_pid == pid)
+                .map(|(_, count)| *count)
+                .sum();
+            push_limited(
+                &mut self.state.process_history,
+                percent(process, tick.samples) as f32,
+            );
+            let megabytes = system.memory(pid).map_or(0.0, |memory| {
+                memory.private_bytes as f32 / (1024.0 * 1024.0)
+            });
+            push_limited(&mut self.state.memory_history, megabytes);
+        }
+    }
+
+    fn refresh(&mut self, system: &mut dyn System) {
+        let filter = Filter {
+            pid: self.state.selected,
+            name: None,
+        };
+
+        let report = build_report(&self.window, &filter, system);
+        self.state.busy_percent = report.busy_percent;
+        self.state.cpu_rows = report.rows;
+        self.state.processes = process_rows(&self.window, system);
+        self.state.selected_name = self.state.selected.map(|pid| system.process_name(pid));
+        self.state.private_bytes = self
+            .state
+            .selected
+            .and_then(|pid| system.memory(pid))
+            .map(|memory| memory.private_bytes);
+
+        let snapshot = system.heap_snapshot();
+        match &snapshot {
+            Some(snapshot) => {
+                self.state.heap_rows = build_heap_report(snapshot, &Filter::default(), system);
+                self.state.heap_held = self.state.heap_rows.iter().map(|r| r.live_bytes).sum();
+                self.state.heap_dropped = snapshot.dropped;
+            }
+            None => {
+                self.state.heap_rows.clear();
+                self.state.heap_held = 0;
+            }
+        }
+
+        // Call stacks and source for the selected row.
+        let mut paths = Vec::new();
+        let mut hot = None;
+        if let Some(key) = &self.state.row {
+            match self.state.view {
+                View::Cpu => {
+                    if let Some(row) = self
+                        .state
+                        .cpu_rows
+                        .iter()
+                        .find(|r| same_row(key, r.pid, &r.function, &r.module))
+                    {
+                        hot = Some((row.file.clone(), row.line));
+                        paths = call_paths(&self.window, row, system, CALL_PATHS_SHOWN)
+                            .into_iter()
+                            .map(|path| path_view(path, |n| format!("{n} samples")))
+                            .collect();
+                    }
+                }
+                View::Heap => {
+                    if let (Some(snapshot), Some(row)) = (
+                        &snapshot,
+                        self.state
+                            .heap_rows
+                            .iter()
+                            .find(|r| same_row(key, r.pid, &r.function, &r.module)),
+                    ) {
+                        hot = Some((row.file.clone(), row.line));
+                        paths = heap_call_paths(snapshot, row, system, CALL_PATHS_SHOWN)
+                            .into_iter()
+                            .map(|path| {
+                                path_view(path, |bytes| format!("{} held", megabytes(bytes)))
+                            })
+                            .collect();
+                    }
+                }
+            }
+        }
+        self.state.paths = paths;
+        if let Some(frame) = &self.state.frame {
+            hot = Some((frame.file.clone(), frame.line));
+        }
+        self.state.source = hot.map(|(file, line)| self.read_source(file, line));
+        self.publish();
+    }
+
+    fn read_source(&self, file: Option<String>, line: u32) -> SourceView {
+        let Some(file) = file else {
+            return SourceView {
+                path: String::new(),
+                line,
+                lines: Err(
+                    "No line information. Add the folder with the PDB on the left.".to_string(),
+                ),
+            };
+        };
+        let path = self.source_map.find(&file);
+        let lines = source::read_around(&path, line, SOURCE_CONTEXT).map_err(|_| {
+            format!(
+                "{file} was not found. Add the folder that holds a copy of the sources on the left."
+            )
+        });
+        SourceView { path, line, lines }
+    }
+
+    fn publish(&self) {
+        let mut model = self.model.lock().unwrap_or_else(|p| p.into_inner());
+        *model = self.state.clone();
+        drop(model);
+        self.ctx.request_repaint();
+    }
+}
+
+fn same_row(key: &RowKey, pid: u32, function: &str, module: &str) -> bool {
+    key.pid == pid && key.function == function && key.module == module
+}
+
+fn path_view(path: CallPath, amount: impl Fn(u64) -> String) -> PathView {
+    PathView {
+        amount: amount(path.samples),
+        frames: path.frames,
+    }
+}
+
+/// Every running process, busiest first, with its CPU share over the window.
+fn process_rows(window: &Window, system: &mut dyn System) -> Vec<ProcessRow> {
+    let samples = window.samples();
+    let busy: HashMap<u32, u64> = window.process_samples();
+    let mut rows: Vec<ProcessRow> = system
+        .processes()
+        .into_iter()
+        .filter(|(pid, _)| *pid != 0)
+        .map(|(pid, name)| ProcessRow {
+            pid,
+            name,
+            cpu_percent: percent(busy.get(&pid).copied().unwrap_or(0), samples),
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.cpu_percent
+            .total_cmp(&a.cpu_percent)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    rows
+}
+
+fn pdb_folder_list(roots: &[PathBuf]) -> Vec<String> {
+    roots
+        .iter()
+        .flat_map(|root| folders::pdb_folders(root))
+        .map(|folder| folder.display().to_string())
+        .collect()
+}
+
+fn push_limited(history: &mut VecDeque<f32>, value: f32) {
+    if history.len() == HISTORY {
+        history.pop_front();
+    }
+    history.push_back(value);
+}
+
+fn percent(part: u64, whole: u64) -> f64 {
+    if whole == 0 {
+        0.0
+    } else {
+        part as f64 * 100.0 / whole as f64
+    }
+}
+
+pub fn megabytes(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+}

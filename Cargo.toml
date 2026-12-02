@@ -13,7 +13,15 @@ categories = ["command-line-utilities", "development-tools::profiling"]
 clap = { version = "4.6", features = ["derive"] }
 ratatui = "0.30"
 
+# Windows draws with Direct3D through wgpu, which falls back to the
+# software renderer on machines and VMs without a usable GPU. Elsewhere the
+# window is only used for --demo, and OpenGL is enough.
+[target.'cfg(not(windows))'.dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "x11"] }
+
 [target.'cfg(windows)'.dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "wgpu"] }
+rfd = { version = "0.18.0", default-features = false }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -24,6 +32,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
     "Win32_System_Time",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [profile.release]

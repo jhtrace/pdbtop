@@ -12,7 +12,7 @@ use crate::memory::HeapSnapshot;
 use crate::profile::{Filter, Location, Resolver, Tick};
 use crate::ui::{Memory, System};
 
-pub use process::is_elevated;
+pub use process::{hide_own_console, is_elevated, restart_elevated};
 
 pub struct WindowsSystem {
     cpu: cpu::CpuSession,
@@ -86,5 +86,25 @@ impl System for WindowsSystem {
 
     fn heap_snapshot(&mut self) -> Option<HeapSnapshot> {
         Some(self.heap.as_ref()?.snapshot())
+    }
+
+    fn processes(&mut self) -> Vec<(u32, String)> {
+        process::list()
+    }
+
+    fn start_heap(&mut self, pids: &[u32]) -> Result<(), String> {
+        // The old session must be gone before a new one with the same
+        // name starts.
+        self.heap = None;
+        self.heap = Some(heap::HeapSession::start(pids)?);
+        Ok(())
+    }
+
+    fn stop_heap(&mut self) {
+        self.heap = None;
+    }
+
+    fn set_symbol_folders(&mut self, folders: &[String]) {
+        self.symbols = symbols::Symbols::new(folders);
     }
 }

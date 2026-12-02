@@ -29,6 +29,14 @@ pub trait System: Resolver {
     fn memory(&mut self, pid: u32) -> Option<Memory>;
     /// The heap call stacks seen so far, or None when `--heap` is off.
     fn heap_snapshot(&mut self) -> Option<HeapSnapshot>;
+    /// Running processes as (process id, exe name).
+    fn processes(&mut self) -> Vec<(u32, String)>;
+    /// Starts recording heap allocations of these processes, replacing
+    /// any earlier recording.
+    fn start_heap(&mut self, pids: &[u32]) -> Result<(), String>;
+    fn stop_heap(&mut self);
+    /// Replaces the extra folders searched for PDB files.
+    fn set_symbol_folders(&mut self, folders: &[String]);
 }
 
 pub struct Options {

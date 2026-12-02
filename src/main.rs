@@ -5,6 +5,7 @@ mod events;
 // PDB folder search is only used on Windows.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod folders;
+mod gui;
 mod memory;
 mod profile;
 mod source;
@@ -66,6 +67,10 @@ struct Args {
     #[arg(long)]
     heap: bool,
 
+    /// Use the terminal screen instead of the window.
+    #[arg(long)]
+    tui: bool,
+
     /// Show made-up data to try the screen. Works anywhere, no admin needed.
     #[arg(long)]
     demo: bool,
@@ -83,6 +88,9 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> Result<(), String> {
+    if args.seconds.is_none() && !args.tui {
+        return run_window(&args);
+    }
     let options = Options {
         filter: Filter {
             pid: args.pid,
@@ -100,6 +108,50 @@ fn run(args: Args) -> Result<(), String> {
         return show(&mut system, &options, &args);
     }
     run_on_this_machine(&options, &args)
+}
+
+/// Opens the window. The profiler itself starts on the window's worker
+/// thread, so a missing admin right shows up as a message in the window.
+fn run_window(args: &Args) -> Result<(), String> {
+    let settings = gui::Settings {
+        pid: args.pid,
+        name: args.name.clone(),
+        symbol_folders: folder_args("--symbols", &args.symbol_paths)?,
+        source_folders: folder_args("--source", &args.source_folders)?,
+        source_maps: args.source_map.clone(),
+        window_seconds: args.window as usize,
+        heap: args.heap,
+    };
+    // Checked here so a bad value is reported before the window opens.
+    SourceMap::new(&args.source_map, Vec::new())?;
+
+    let demo = args.demo;
+    let start: gui::Start = Box::new(move |symbol_folders: &[String]| {
+        if demo {
+            return Ok(Box::new(demo::DemoSystem::new(false)) as Box<dyn System>);
+        }
+        start_profiler(symbol_folders)
+    });
+    #[cfg(windows)]
+    windows::hide_own_console();
+    gui::run(start, settings)
+}
+
+#[cfg(windows)]
+fn start_profiler(symbol_folders: &[String]) -> Result<Box<dyn System>, String> {
+    if !windows::is_elevated() {
+        return Err("Sampling the CPU needs administrator rights.".to_string());
+    }
+    let system = windows::WindowsSystem::start(symbol_folders, &Filter::default(), false)?;
+    Ok(Box::new(system))
+}
+
+#[cfg(not(windows))]
+fn start_profiler(_symbol_folders: &[String]) -> Result<Box<dyn System>, String> {
+    Err(
+        "pdbtop samples with ETW, so it only runs on Windows. Try --demo to see the window."
+            .to_string(),
+    )
 }
 
 fn folder_args(option: &str, values: &[String]) -> Result<Vec<std::path::PathBuf>, String> {

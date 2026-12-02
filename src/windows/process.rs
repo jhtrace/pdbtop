@@ -140,23 +140,118 @@ pub fn memory(pid: u32) -> Option<Memory> {
 
 /// Ids of the running processes whose exe name matches `wanted`.
 pub fn find_pids(wanted: &str) -> Vec<u32> {
-    let mut pids = Vec::new();
+    list()
+        .into_iter()
+        .filter(|(_, name)| name_matches(name, wanted))
+        .map(|(pid, _)| pid)
+        .collect()
+}
+
+/// Running processes as (process id, exe name).
+pub fn list() -> Vec<(u32, String)> {
+    let mut processes = Vec::new();
     // SAFETY: plain Win32 calls; the snapshot handle is closed by `Handle`.
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snapshot.is_null() || snapshot as isize == -1 {
-            return pids;
+            return processes;
         }
         let snapshot = Handle(snapshot);
         let mut entry: PROCESSENTRY32W = mem::zeroed();
         entry.dwSize = mem::size_of::<PROCESSENTRY32W>() as u32;
         let mut more = Process32FirstW(snapshot.0, &mut entry) != 0;
         while more {
-            if name_matches(&from_wide(&entry.szExeFile), wanted) {
-                pids.push(entry.th32ProcessID);
-            }
+            processes.push((entry.th32ProcessID, printable(&from_wide(&entry.szExeFile))));
             more = Process32NextW(snapshot.0, &mut entry) != 0;
         }
     }
-    pids
+    processes
+}
+
+/// Starts this program again with the same arguments, asking Windows for
+/// administrator rights. Returns false when the user said no.
+pub fn restart_elevated() -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let exe: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+    let arguments: Vec<String> = std::env::args()
+        .skip(1)
+        .map(|a| quote_argument(&a))
+        .collect();
+    let arguments = super::session::wide(&arguments.join(" "));
+    let verb = super::session::wide("runas");
+    // SAFETY: all strings are NUL terminated and live across the call.
+    let result = unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            verb.as_ptr(),
+            exe.as_ptr(),
+            arguments.as_ptr(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // ShellExecute returns a value above 32 on success.
+    result as isize > 32
+}
+
+/// Quotes one argument the way the C runtime splits command lines, so it
+/// reaches the new process unchanged.
+fn quote_argument(argument: &str) -> String {
+    if !argument.is_empty() && !argument.contains([' ', '\t', '"']) {
+        return argument.to_string();
+    }
+    let mut quoted = String::from('"');
+    let mut backslashes = 0;
+    for c in argument.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                quoted.push_str(&"\\".repeat(backslashes * 2 + 1));
+                quoted.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                quoted.push_str(&"\\".repeat(backslashes));
+                quoted.push(c);
+                backslashes = 0;
+            }
+        }
+    }
+    quoted.push_str(&"\\".repeat(backslashes * 2));
+    quoted.push('"');
+    quoted
+}
+
+/// Closes the console window that Windows opens when pdbtop is started by
+/// double click. A console shared with a terminal is left alone.
+pub fn hide_own_console() {
+    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+
+    let mut processes = [0u32; 2];
+    // SAFETY: the buffer holds as many ids as we say.
+    unsafe {
+        if GetConsoleProcessList(processes.as_mut_ptr(), processes.len() as u32) == 1 {
+            FreeConsole();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quote_argument;
+
+    #[test]
+    fn quotes_arguments_for_the_command_line() {
+        assert_eq!(quote_argument("--demo"), "--demo");
+        assert_eq!(quote_argument(r"C:\My Files\src"), r#""C:\My Files\src""#);
+        assert_eq!(quote_argument(r"C:\My Files\"), r#""C:\My Files\\""#);
+        assert_eq!(quote_argument(r#"a"b"#), r#""a\"b""#);
+        assert_eq!(quote_argument(""), r#""""#);
+    }
 }

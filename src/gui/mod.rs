@@ -1,0 +1,1240 @@
+//! The window: processes and folders on the left, the hottest functions in
+//! the middle, call stacks and source code below.
+
+mod theme;
+mod worker;
+
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use eframe::egui::{
+    self, Align, Align2, Color32, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui, vec2,
+};
+
+use crate::folders;
+use crate::profile::Location;
+use theme::*;
+use worker::{Command, Model, RowKey, View, megabytes};
+
+pub use worker::{Settings, Start};
+
+const ROW_HEIGHT: f32 = 22.0;
+const CHART_HEIGHT: f32 = 84.0;
+
+pub fn run(start: Start, settings: Settings) -> Result<(), String> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("pdbtop")
+            .with_inner_size([1360.0, 860.0])
+            .with_min_inner_size([900.0, 560.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "pdbtop",
+        options,
+        Box::new(move |cc| {
+            theme::load_fonts(&cc.egui_ctx);
+            theme::apply(&cc.egui_ctx);
+            Ok(Box::new(App::new(cc.egui_ctx.clone(), start, settings)))
+        }),
+    )
+    .map_err(|e| format!("could not open the window: {e}"))
+}
+
+struct App {
+    model: Arc<Mutex<Model>>,
+    commands: Sender<Command>,
+    worker: Option<JoinHandle<()>>,
+    process_filter: String,
+    symbol_input: String,
+    source_input: String,
+    folder_error: Option<String>,
+    /// The source position last scrolled to, so the view jumps only when
+    /// a different line is picked.
+    scrolled_to: Option<(String, u32)>,
+}
+
+impl App {
+    fn new(ctx: egui::Context, start: Start, settings: Settings) -> Self {
+        let model = Arc::new(Mutex::new(Model::default()));
+        let (commands, receiver) = mpsc::channel();
+        let worker = worker::spawn(start, settings, model.clone(), receiver, ctx);
+        App {
+            model,
+            commands,
+            worker: Some(worker),
+            process_filter: String::new(),
+            symbol_input: String::new(),
+            source_input: String::new(),
+            folder_error: None,
+            scrolled_to: None,
+        }
+    }
+
+    fn send(&self, command: Command) {
+        // Fails only after the worker stopped, and then there is nothing to do.
+        let _ = self.commands.send(command);
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let model = self.model.lock().unwrap_or_else(|p| p.into_inner()).clone();
+
+        if ui.input(|i| i.key_pressed(egui::Key::Space)) && !ui.ctx().egui_wants_keyboard_input() {
+            self.send(Command::Pause(!model.paused));
+        }
+
+        egui::Panel::bottom("status")
+            .exact_size(24.0)
+            .frame(egui::Frame::new().fill(status_color(&model)))
+            .show(ui, |ui| status_bar(ui, &model));
+
+        egui::Panel::left("activity")
+            .exact_size(48.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(SIDE)
+                    .stroke(Stroke::new(1.0, BORDER)),
+            )
+            .show(ui, |ui| self.activity_bar(ui, &model));
+
+        egui::Panel::left("side")
+            .default_size(290.0)
+            .size_range(220.0..=480.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(SIDE)
+                    .inner_margin(egui::Margin::symmetric(0, 6)),
+            )
+            .show(ui, |ui| self.side_bar(ui, &model));
+
+        if !model.started {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(EDITOR))
+                .show(ui, |ui| start_screen(ui, &model));
+            return;
+        }
+
+        egui::Panel::bottom("details")
+            .resizable(true)
+            .default_size(330.0)
+            .size_range(120.0..=700.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(EDITOR)
+                    .stroke(Stroke::new(1.0, BORDER)),
+            )
+            .show(ui, |ui| self.details(ui, &model));
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(EDITOR))
+            .show(ui, |ui| self.main_area(ui, &model));
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        // Dropping the sender tells the worker to stop; joining it makes
+        // sure the ETW sessions are closed before the process ends.
+        self.commands = mpsc::channel().0;
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Activity bar and side bar
+// ---------------------------------------------------------------------------
+
+impl App {
+    fn activity_bar(&self, ui: &mut Ui, model: &Model) {
+        ui.add_space(6.0);
+        for (view, tip) in [(View::Cpu, "CPU"), (View::Heap, "Heap memory")] {
+            let (rect, response) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::click());
+            let active = model.view == view;
+            let color = if active || response.hovered() {
+                TEXT_BRIGHT
+            } else {
+                TEXT_FAINT
+            };
+            if active {
+                ui.painter().rect_filled(
+                    Rect::from_min_size(rect.min, vec2(2.0, rect.height())),
+                    0.0,
+                    ACCENT,
+                );
+            }
+            match view {
+                View::Cpu => paint_chip_icon(ui, rect.center(), color),
+                View::Heap => paint_memory_icon(ui, rect.center(), color),
+            }
+            if response.on_hover_text(tip).clicked() {
+                self.send(Command::SetView(view));
+            }
+        }
+    }
+
+    fn side_bar(&mut self, ui: &mut Ui, model: &Model) {
+        let folders_height = 300.0;
+        let list_height = (ui.available_height() - folders_height).max(120.0);
+
+        section_title(ui, "PROCESSES");
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.process_filter)
+                    .hint_text("Filter by name or id")
+                    .desired_width(ui.available_width() - 10.0),
+            );
+        });
+        ui.add_space(4.0);
+
+        egui::ScrollArea::vertical()
+            .id_salt("processes")
+            .max_height(list_height)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if side_row(ui, model.selected.is_none(), "All processes", "", None).clicked() {
+                    self.send(Command::SelectProcess(None));
+                }
+                let filter = self.process_filter.to_lowercase();
+                for process in &model.processes {
+                    if !filter.is_empty()
+                        && !process.name.to_lowercase().contains(&filter)
+                        && !process.pid.to_string().starts_with(&filter)
+                    {
+                        continue;
+                    }
+                    let selected = model.selected == Some(process.pid);
+                    let label = format!("{}  ", process.name);
+                    let detail = process.pid.to_string();
+                    let cpu = (process.cpu_percent >= 0.05).then_some(process.cpu_percent);
+                    if side_row(ui, selected, &label, &detail, cpu).clicked() {
+                        self.send(Command::SelectProcess(Some(process.pid)));
+                    }
+                }
+            });
+
+        ui.add_space(8.0);
+        ui.painter().hline(
+            ui.max_rect().x_range(),
+            ui.cursor().top(),
+            Stroke::new(1.0, BORDER),
+        );
+        ui.add_space(6.0);
+
+        egui::ScrollArea::vertical()
+            .id_salt("folders")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let symbols = folder_section(
+                    ui,
+                    "PDB FOLDERS",
+                    "Searched with subfolders",
+                    &model.symbol_folders,
+                    &mut self.symbol_input,
+                );
+                let sources = folder_section(
+                    ui,
+                    "SOURCE FOLDERS",
+                    "Files are matched by name; build paths don't matter",
+                    &model.source_folders,
+                    &mut self.source_input,
+                );
+                if let Some(error) = &self.folder_error {
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        ui.label(RichText::new(error).color(WARNING).small());
+                    });
+                }
+                self.apply_folder_change(
+                    symbols,
+                    model.symbol_folders.clone(),
+                    "PDB",
+                    Command::SetSymbolFolders,
+                );
+                self.apply_folder_change(
+                    sources,
+                    model.source_folders.clone(),
+                    "source",
+                    Command::SetSourceFolders,
+                );
+            });
+    }
+
+    fn apply_folder_change(
+        &mut self,
+        change: FolderChange,
+        mut folders: Vec<PathBuf>,
+        kind: &str,
+        command: fn(Vec<PathBuf>) -> Command,
+    ) {
+        match change {
+            FolderChange::None => return,
+            FolderChange::Remove(index) => {
+                folders.remove(index);
+            }
+            FolderChange::Add(path) => match folders::existing_folder(kind, &path) {
+                Ok(folder) if !folders.contains(&folder) => folders.push(folder),
+                Ok(_) => return,
+                Err(_) => {
+                    self.folder_error = Some(format!("{path} is not a folder"));
+                    return;
+                }
+            },
+        }
+        self.folder_error = None;
+        self.send(command(folders));
+    }
+}
+
+enum FolderChange {
+    None,
+    Add(String),
+    Remove(usize),
+}
+
+fn folder_section(
+    ui: &mut Ui,
+    title: &str,
+    hint: &str,
+    folders: &[PathBuf],
+    input: &mut String,
+) -> FolderChange {
+    let mut change = FolderChange::None;
+    section_title(ui, title);
+    for (index, folder) in folders.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            paint_folder_icon(ui);
+            let text = folder.display().to_string();
+            let room = ui.available_width() - 34.0;
+            ui.scope(|ui| {
+                ui.set_max_width(room);
+                ui.add(egui::Label::new(RichText::new(&text).color(TEXT)).truncate())
+                    .on_hover_text(&text);
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(8.0);
+                if ui
+                    .add(egui::Button::new(RichText::new("×").color(TEXT_DIM)).frame(false))
+                    .on_hover_text("Remove")
+                    .clicked()
+                {
+                    change = FolderChange::Remove(index);
+                }
+            });
+        });
+    }
+    ui.horizontal(|ui| {
+        ui.add_space(12.0);
+        let browse = browse_button(ui);
+        let width = ui.available_width() - 60.0;
+        let edit = ui.add(
+            egui::TextEdit::singleline(input)
+                .hint_text("Paste a folder path")
+                .desired_width(width),
+        );
+        let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if (ui.button("Add").clicked() || entered) && !input.trim().is_empty() {
+            change = FolderChange::Add(input.trim().to_string());
+            input.clear();
+        }
+        if let Some(path) = browse {
+            change = FolderChange::Add(path);
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.add_space(12.0);
+        ui.label(RichText::new(hint).color(TEXT_FAINT).small());
+    });
+    ui.add_space(10.0);
+    change
+}
+
+/// A native folder picker on Windows. Elsewhere the path is typed.
+#[cfg(windows)]
+fn browse_button(ui: &mut Ui) -> Option<String> {
+    if ui.button("Browse...").clicked() {
+        return rfd::FileDialog::new()
+            .pick_folder()
+            .map(|path| path.display().to_string());
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn browse_button(_ui: &mut Ui) -> Option<String> {
+    None
+}
+
+fn section_title(ui: &mut Ui, title: &str) {
+    ui.horizontal(|ui| {
+        ui.add_space(12.0);
+        ui.label(RichText::new(title).size(11.0).strong().color(TEXT_DIM));
+    });
+    ui.add_space(2.0);
+}
+
+fn side_row(
+    ui: &mut Ui,
+    selected: bool,
+    label: &str,
+    detail: &str,
+    cpu: Option<f64>,
+) -> egui::Response {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::click());
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, 0.0, SELECTED);
+        painter.rect_stroke(
+            rect.shrink(0.5),
+            0.0,
+            Stroke::new(1.0, ACCENT),
+            egui::StrokeKind::Inside,
+        );
+    } else if response.hovered() {
+        painter.rect_filled(rect, 0.0, HOVER);
+    }
+    let font = FontId::proportional(13.0);
+    let name = painter.layout_no_wrap(
+        label.to_string(),
+        font.clone(),
+        if selected { TEXT_BRIGHT } else { TEXT },
+    );
+    let left = Pos2::new(rect.left() + 20.0, rect.center().y - name.size().y / 2.0);
+    let name_width = name.size().x;
+    painter.galley(left, name, TEXT);
+    painter.text(
+        Pos2::new(left.x + name_width, rect.center().y),
+        Align2::LEFT_CENTER,
+        detail,
+        FontId::proportional(11.5),
+        TEXT_FAINT,
+    );
+    if let Some(cpu) = cpu {
+        painter.text(
+            Pos2::new(rect.right() - 12.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            format!("{cpu:.1}%"),
+            FontId::monospace(12.0),
+            CPU,
+        );
+    }
+    response
+}
+
+// ---------------------------------------------------------------------------
+// Main area: tabs, charts and the table
+// ---------------------------------------------------------------------------
+
+impl App {
+    fn main_area(&mut self, ui: &mut Ui, model: &Model) {
+        self.tabs(ui, model);
+        egui::Frame::new()
+            .inner_margin(egui::Margin {
+                left: 14,
+                right: 14,
+                top: 10,
+                bottom: 6,
+            })
+            .show(ui, |ui| {
+                charts(ui, model);
+                ui.add_space(10.0);
+                match model.view {
+                    View::Cpu => self.cpu_table(ui, model),
+                    View::Heap => self.heap_area(ui, model),
+                }
+            });
+    }
+
+    fn tabs(&self, ui: &mut Ui, model: &Model) {
+        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 35.0), Sense::hover());
+        ui.painter().rect_filled(bar, 0.0, SIDE);
+        ui.painter()
+            .hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, BORDER));
+
+        let mut x = bar.left();
+        for (view, title) in [(View::Cpu, "CPU"), (View::Heap, "Heap memory")] {
+            let galley =
+                ui.painter()
+                    .layout_no_wrap(title.to_string(), FontId::proportional(13.0), TEXT);
+            let rect = Rect::from_min_size(
+                Pos2::new(x, bar.top()),
+                vec2(galley.size().x + 36.0, bar.height()),
+            );
+            let response = ui.interact(rect, ui.scope_id().with(title), Sense::click());
+            let active = model.view == view;
+            let painter = ui.painter();
+            painter.rect_filled(rect, 0.0, if active { EDITOR } else { SIDE });
+            painter.vline(rect.right(), rect.y_range(), Stroke::new(1.0, BORDER));
+            if active {
+                painter.hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.5, ACCENT));
+            }
+            let dot = if view == View::Cpu { CPU } else { HEAP };
+            painter.circle_filled(Pos2::new(rect.left() + 14.0, rect.center().y), 3.5, dot);
+            painter.text(
+                Pos2::new(rect.left() + 24.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                title,
+                FontId::proportional(13.0),
+                if active { TEXT_BRIGHT } else { TEXT_DIM },
+            );
+            if response.clicked() {
+                self.send(Command::SetView(view));
+            }
+            x = rect.right();
+        }
+
+        // Pause on the right of the tab bar, like editor actions.
+        let label = if model.paused { "Resume" } else { "Pause" };
+        let rect = Rect::from_min_size(
+            Pos2::new(bar.right() - 100.0, bar.top() + 6.0),
+            vec2(90.0, 23.0),
+        );
+        let button = ui.put(
+            rect,
+            egui::Button::new(RichText::new(label).color(TEXT)).frame(false),
+        );
+        if button.on_hover_text("Freeze the numbers (Space)").clicked() {
+            self.send(Command::Pause(!model.paused));
+        }
+    }
+
+    fn cpu_table(&mut self, ui: &mut Ui, model: &Model) {
+        let fixed = [
+            Column::new("TOTAL %", 130.0, true),
+            Column::new("PROCESS %", 80.0, true),
+            Column::new("FUNCTION", 0.0, false),
+            Column::new("SOURCE", 230.0, false),
+            Column::new("MODULE", 150.0, false),
+            Column::new("PROCESS", 150.0, false),
+        ];
+        let max = model
+            .cpu_rows
+            .first()
+            .map_or(1.0, |row| row.total_percent.max(0.01));
+        let rows: Vec<TableRow> = model
+            .cpu_rows
+            .iter()
+            .map(|row| TableRow {
+                key: RowKey {
+                    pid: row.pid,
+                    function: row.function.clone(),
+                    module: row.module.clone(),
+                },
+                bar: Some((row.total_percent / max, CPU)),
+                cells: vec![
+                    format!("{:.2}", row.total_percent),
+                    format!("{:.1}", row.process_percent),
+                    row.function.clone(),
+                    source_text(&row.file, row.line),
+                    row.module.clone(),
+                    format!("{} ({})", row.process, row.pid),
+                ],
+            })
+            .collect();
+        if rows.is_empty() {
+            empty_note(ui, "Waiting for samples...");
+            return;
+        }
+        if let Some(key) = table(ui, "cpu", &fixed, &rows, model.row.as_ref()) {
+            self.send(Command::SelectRow(Some(key)));
+        }
+    }
+
+    fn heap_area(&mut self, ui: &mut Ui, model: &Model) {
+        let Some(heap_pid) = model.heap_pid else {
+            self.heap_start_card(ui, model);
+            return;
+        };
+        let name = model
+            .processes
+            .iter()
+            .find(|p| p.pid == heap_pid)
+            .map_or("process", |p| p.name.as_str());
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(megabytes(model.heap_held))
+                    .size(18.0)
+                    .color(HEAP)
+                    .strong(),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "held by {name} ({heap_pid}), allocated since recording started"
+                ))
+                .color(TEXT_DIM),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Stop recording").clicked() {
+                    self.send(Command::TrackHeap(false));
+                }
+            });
+        });
+        if model.heap_dropped > 0 {
+            ui.label(
+                RichText::new(format!(
+                    "{} allocations not tracked: limit reached",
+                    model.heap_dropped
+                ))
+                .color(WARNING)
+                .small(),
+            );
+        }
+        ui.add_space(6.0);
+
+        let columns = [
+            Column::new("HELD", 130.0, true),
+            Column::new("BLOCKS", 80.0, true),
+            Column::new("ALLOCS", 80.0, true),
+            Column::new("FUNCTION", 0.0, false),
+            Column::new("SOURCE", 230.0, false),
+            Column::new("MODULE", 150.0, false),
+        ];
+        let max = model
+            .heap_rows
+            .first()
+            .map_or(1.0, |row| row.live_bytes.max(1) as f64);
+        let rows: Vec<TableRow> = model
+            .heap_rows
+            .iter()
+            .map(|row| TableRow {
+                key: RowKey {
+                    pid: row.pid,
+                    function: row.function.clone(),
+                    module: row.module.clone(),
+                },
+                bar: Some((row.live_bytes as f64 / max, HEAP)),
+                cells: vec![
+                    megabytes(row.live_bytes),
+                    row.live_blocks.to_string(),
+                    row.allocations.to_string(),
+                    row.function.clone(),
+                    source_text(&row.file, row.line),
+                    row.module.clone(),
+                ],
+            })
+            .collect();
+        if rows.is_empty() {
+            empty_note(
+                ui,
+                "No allocations held yet. Use the program, then look again.",
+            );
+            return;
+        }
+        if let Some(key) = table(ui, "heap", &columns, &rows, model.row.as_ref()) {
+            self.send(Command::SelectRow(Some(key)));
+        }
+    }
+
+    fn heap_start_card(&self, ui: &mut Ui, model: &Model) {
+        ui.add_space(30.0);
+        ui.vertical_centered(|ui| {
+            egui::Frame::new()
+                .fill(SIDE)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(6)
+                .inner_margin(24)
+                .show(ui, |ui| {
+                    ui.set_max_width(520.0);
+                    ui.label(
+                        RichText::new("Which code holds heap memory?")
+                            .size(17.0)
+                            .color(TEXT_BRIGHT),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        "pdbtop records every allocation of one process with its call stack and \
+                         shows the functions whose memory is still held.",
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Only memory allocated after you start is counted. The process runs \
+                             slower while recording.",
+                        )
+                        .color(TEXT_DIM),
+                    );
+                    ui.add_space(14.0);
+                    match (model.selected, &model.selected_name) {
+                        (Some(_), Some(name)) => {
+                            let button = egui::Button::new(
+                                RichText::new(format!("Start recording {name}")).color(TEXT_BRIGHT),
+                            )
+                            .fill(ACCENT);
+                            if ui.add(button).clicked() {
+                                self.send(Command::TrackHeap(true));
+                            }
+                        }
+                        _ => {
+                            ui.label(
+                                RichText::new("Pick a process on the left first.").color(WARNING),
+                            );
+                        }
+                    }
+                    if let Some(error) = &model.heap_error {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(error).color(WARNING));
+                    }
+                });
+        });
+    }
+}
+
+struct Column {
+    title: &'static str,
+    /// 0 means "take the space left".
+    width: f32,
+    right: bool,
+}
+
+impl Column {
+    const fn new(title: &'static str, width: f32, right: bool) -> Self {
+        Column {
+            title,
+            width,
+            right,
+        }
+    }
+}
+
+struct TableRow {
+    key: RowKey,
+    /// A bar behind the first cell: (fraction of the largest, color).
+    bar: Option<(f64, Color32)>,
+    cells: Vec<String>,
+}
+
+/// Draws a sortable-looking table and returns the row the user clicked.
+fn table(
+    ui: &mut Ui,
+    id: &str,
+    columns: &[Column],
+    rows: &[TableRow],
+    selected: Option<&RowKey>,
+) -> Option<RowKey> {
+    let width = ui.available_width();
+    let fixed: f32 = columns.iter().map(|c| c.width).sum();
+    // On a narrow window the fixed columns shrink so every column stays
+    // visible; the function column keeps at least MIN_FLEX.
+    const MIN_FLEX: f32 = 160.0;
+    let shrink = ((width - MIN_FLEX) / fixed).min(1.0);
+    let flex = (width - fixed * shrink).max(MIN_FLEX);
+    let widths: Vec<f32> = columns
+        .iter()
+        .map(|c| {
+            if c.width == 0.0 {
+                flex
+            } else {
+                c.width * shrink
+            }
+        })
+        .collect();
+
+    let (header, _) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::hover());
+    paint_cells(ui, header, columns, &widths, |index| {
+        (
+            columns[index].title.to_string(),
+            TEXT_DIM,
+            FontId::proportional(11.0),
+        )
+    });
+    ui.painter()
+        .hline(header.x_range(), header.bottom(), Stroke::new(1.0, BORDER));
+
+    let mut clicked = None;
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .auto_shrink([false, false])
+        .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
+            for row in &rows[range] {
+                let (rect, response) =
+                    ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::click());
+                let is_selected = selected == Some(&row.key);
+                let painter = ui.painter();
+                if is_selected {
+                    painter.rect_filled(rect, 0.0, SELECTED);
+                } else if response.hovered() {
+                    painter.rect_filled(rect, 0.0, HOVER);
+                }
+                if let Some((fraction, color)) = row.bar {
+                    let bar_width = (widths[0] - 16.0) * fraction.clamp(0.0, 1.0) as f32;
+                    let bar = Rect::from_min_size(
+                        Pos2::new(rect.left() + 8.0, rect.center().y - 6.0),
+                        vec2(bar_width.max(1.0), 12.0),
+                    );
+                    painter.rect_filled(bar, 2.0, color.gamma_multiply(0.35));
+                }
+                paint_cells(ui, rect, columns, &widths, |index| {
+                    let color = match columns[index].title {
+                        "FUNCTION" => FUNCTION,
+                        "SOURCE" | "MODULE" => TEXT_DIM,
+                        _ => TEXT,
+                    };
+                    (row.cells[index].clone(), color, FontId::monospace(12.5))
+                });
+                if response.clicked() {
+                    clicked = Some(row.key.clone());
+                }
+            }
+        });
+    clicked
+}
+
+fn paint_cells(
+    ui: &Ui,
+    rect: Rect,
+    columns: &[Column],
+    widths: &[f32],
+    cell: impl Fn(usize) -> (String, Color32, FontId),
+) {
+    let mut x = rect.left();
+    for (index, column) in columns.iter().enumerate() {
+        let cell_rect = Rect::from_min_max(
+            Pos2::new(x + 8.0, rect.top()),
+            Pos2::new(x + widths[index] - 8.0, rect.bottom()),
+        );
+        let (text, color, font) = cell(index);
+        let painter = ui.painter().with_clip_rect(cell_rect);
+        let (pos, align) = if column.right {
+            (
+                Pos2::new(cell_rect.right(), rect.center().y),
+                Align2::RIGHT_CENTER,
+            )
+        } else {
+            (
+                Pos2::new(cell_rect.left(), rect.center().y),
+                Align2::LEFT_CENTER,
+            )
+        };
+        painter.text(pos, align, text, font, color);
+        x += widths[index];
+    }
+}
+
+fn charts(ui: &mut Ui, model: &Model) {
+    let width = ui.available_width();
+    let gap = 12.0;
+    let half = (width - gap) / 2.0;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let title = match &model.selected_name {
+            Some(name) => format!(
+                "CPU  ·  machine {:.0}%  ·  {name}",
+                last(&model.busy_history)
+            ),
+            None => format!("CPU  ·  machine {:.0}%", last(&model.busy_history)),
+        };
+        chart(
+            ui,
+            half,
+            &title,
+            &[
+                (&model.busy_history, MACHINE),
+                (&model.process_history, CPU),
+            ],
+            100.0,
+            "%",
+        );
+        let (title, top) = match model.private_bytes {
+            Some(bytes) => (
+                format!("Memory  ·  {} private", megabytes(bytes)),
+                model.memory_history.iter().copied().fold(1.0, f32::max) * 1.25,
+            ),
+            None => ("Memory  ·  pick a process".to_string(), 1.0),
+        };
+        chart(
+            ui,
+            half,
+            &title,
+            &[(&model.memory_history, HEAP)],
+            top,
+            " MB",
+        );
+    });
+}
+
+fn chart(
+    ui: &mut Ui,
+    width: f32,
+    title: &str,
+    series: &[(&std::collections::VecDeque<f32>, Color32)],
+    top: f32,
+    unit: &str,
+) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, CHART_HEIGHT), Sense::hover());
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        4.0,
+        SIDE,
+        Stroke::new(1.0, BORDER),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.left_top() + vec2(10.0, 8.0),
+        Align2::LEFT_TOP,
+        title,
+        FontId::proportional(12.0),
+        TEXT_DIM,
+    );
+    painter.text(
+        rect.right_top() + vec2(-10.0, 8.0),
+        Align2::RIGHT_TOP,
+        format!("{top:.0}{unit}"),
+        FontId::monospace(10.5),
+        TEXT_FAINT,
+    );
+
+    let plot = Rect::from_min_max(
+        rect.left_top() + vec2(10.0, 28.0),
+        rect.right_bottom() - vec2(10.0, 8.0),
+    );
+    for fraction in [0.0, 0.5, 1.0] {
+        let y = plot.bottom() - plot.height() * fraction;
+        painter.hline(
+            plot.x_range(),
+            y,
+            Stroke::new(1.0, Color32::from_rgb(0x2a, 0x2a, 0x2a)),
+        );
+    }
+    let slots = 120.0;
+    for (history, color) in series {
+        if history.len() < 2 {
+            continue;
+        }
+        let start = slots - history.len() as f32;
+        let points: Vec<Pos2> = history
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                let x = plot.left() + plot.width() * (start + index as f32) / (slots - 1.0);
+                let y = plot.bottom() - plot.height() * (value / top).clamp(0.0, 1.0);
+                Pos2::new(x, y)
+            })
+            .collect();
+        painter.add(egui::Shape::line(points, Stroke::new(1.5, *color)));
+    }
+}
+
+fn last(history: &std::collections::VecDeque<f32>) -> f32 {
+    history.back().copied().unwrap_or(0.0)
+}
+
+// ---------------------------------------------------------------------------
+// Bottom panel: call stacks and source
+// ---------------------------------------------------------------------------
+
+impl App {
+    fn details(&mut self, ui: &mut Ui, model: &Model) {
+        let stacks_width = (ui.available_width() * 0.42).max(320.0);
+        egui::Panel::left("stacks")
+            .default_size(stacks_width)
+            .size_range(240.0..=900.0)
+            .frame(egui::Frame::new().fill(EDITOR))
+            .show(ui, |ui| {
+                panel_title(ui, "CALL STACKS", "");
+                self.call_stacks(ui, model);
+            });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(EDITOR))
+            .show(ui, |ui| {
+                let path = model
+                    .source
+                    .as_ref()
+                    .map_or(String::new(), |s| s.path.clone());
+                panel_title(ui, "SOURCE", &path);
+                self.source_view(ui, model);
+            });
+    }
+
+    fn call_stacks(&mut self, ui: &mut Ui, model: &Model) {
+        if model.row.is_none() {
+            empty_note(ui, "Click a row to see how the program got there.");
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("stacks")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (index, path) in model.paths.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(format!("Path {}", index + 1))
+                                .color(TEXT_BRIGHT)
+                                .strong(),
+                        );
+                        ui.label(RichText::new(&path.amount).color(TEXT_DIM));
+                    });
+                    for frame in &path.frames {
+                        let selected = model.frame.as_ref() == Some(frame);
+                        if frame_row(ui, frame, selected).clicked() {
+                            self.send(Command::ShowFrame(frame.clone()));
+                        }
+                    }
+                    ui.add_space(6.0);
+                }
+            });
+    }
+
+    fn source_view(&mut self, ui: &mut Ui, model: &Model) {
+        let Some(source) = &model.source else {
+            empty_note(ui, "The selected line shows up here.");
+            return;
+        };
+        let lines = match &source.lines {
+            Ok(lines) => lines,
+            Err(message) => {
+                empty_note(ui, message);
+                return;
+            }
+        };
+        let position = (source.path.clone(), source.line);
+        let jump = self.scrolled_to.as_ref() != Some(&position);
+        egui::ScrollArea::both()
+            .id_salt("source")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for line in lines {
+                    let width = ui.available_width().max(600.0);
+                    let (rect, _) = ui.allocate_exact_size(vec2(width, 19.0), Sense::hover());
+                    let hot = line.number == source.line;
+                    let painter = ui.painter();
+                    if hot {
+                        painter.rect_filled(rect, 0.0, HOT_LINE);
+                        painter.rect_filled(
+                            Rect::from_min_size(rect.min, vec2(3.0, rect.height())),
+                            0.0,
+                            CPU,
+                        );
+                        if jump {
+                            ui.scroll_to_rect(rect, Some(Align::Center));
+                        }
+                    }
+                    painter.text(
+                        Pos2::new(rect.left() + 52.0, rect.center().y),
+                        Align2::RIGHT_CENTER,
+                        line.number.to_string(),
+                        FontId::monospace(12.5),
+                        if hot { TEXT_BRIGHT } else { TEXT_FAINT },
+                    );
+                    painter.text(
+                        Pos2::new(rect.left() + 70.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        &line.text,
+                        FontId::monospace(12.5),
+                        if hot { TEXT_BRIGHT } else { TEXT },
+                    );
+                }
+            });
+        if jump {
+            self.scrolled_to = Some(position);
+        }
+    }
+}
+
+fn panel_title(ui: &mut Ui, title: &str, detail: &str) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+    let painter = ui.painter();
+    painter.text(
+        Pos2::new(rect.left() + 12.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(11.0),
+        TEXT_BRIGHT,
+    );
+    painter.with_clip_rect(rect.shrink2(vec2(12.0, 0.0))).text(
+        Pos2::new(rect.left() + 110.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        detail,
+        FontId::proportional(11.5),
+        TEXT_FAINT,
+    );
+    painter.hline(
+        (rect.left() + 12.0)..=(rect.left() + 12.0 + if title == "SOURCE" { 46.0 } else { 80.0 }),
+        rect.bottom() - 1.0,
+        Stroke::new(1.0, ACCENT),
+    );
+}
+
+fn frame_row(ui: &mut Ui, frame: &Location, selected: bool) -> egui::Response {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::click());
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, 0.0, SELECTED);
+    } else if response.hovered() {
+        painter.rect_filled(rect, 0.0, HOVER);
+    }
+    let function =
+        painter.layout_no_wrap(frame.function.clone(), FontId::monospace(12.5), FUNCTION);
+    let function_width = function.size().x;
+    painter.galley(
+        Pos2::new(
+            rect.left() + 28.0,
+            rect.center().y - function.size().y / 2.0,
+        ),
+        function,
+        FUNCTION,
+    );
+    painter.with_clip_rect(rect).text(
+        Pos2::new(rect.left() + 40.0 + function_width, rect.center().y),
+        Align2::LEFT_CENTER,
+        source_text(&frame.file, frame.line),
+        FontId::proportional(12.0),
+        TEXT_FAINT,
+    );
+    response
+}
+
+// ---------------------------------------------------------------------------
+// Status bar, start screen, small helpers
+// ---------------------------------------------------------------------------
+
+fn status_color(model: &Model) -> Color32 {
+    if model.error.is_some() {
+        STATUS_ERROR
+    } else if model.paused {
+        STATUS_PAUSED
+    } else {
+        STATUS
+    }
+}
+
+fn status_bar(ui: &mut Ui, model: &Model) {
+    ui.horizontal_centered(|ui| {
+        ui.add_space(10.0);
+        let white = |text: String| RichText::new(text).color(TEXT_BRIGHT).size(12.0);
+        let state = if model.error.is_some() {
+            "Stopped"
+        } else if !model.started {
+            "Starting..."
+        } else if model.paused {
+            "Paused"
+        } else {
+            "Sampling"
+        };
+        ui.label(white(state.to_string()));
+        ui.add_space(14.0);
+        ui.label(white(format!("CPU {:.1}%", model.busy_percent)));
+        ui.add_space(14.0);
+        if let (Some(pid), Some(name)) = (model.selected, &model.selected_name) {
+            let memory = model.private_bytes.map(megabytes).unwrap_or_default();
+            ui.label(white(format!("{name} ({pid})  {memory}")));
+            ui.add_space(14.0);
+        }
+        if model.heap_pid.is_some() {
+            ui.label(white(format!(
+                "Heap recording  {}",
+                megabytes(model.heap_held)
+            )));
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(10.0);
+            ui.label(white(format!("{} s window", model.window_seconds)));
+        });
+    });
+}
+
+fn start_screen(ui: &mut Ui, model: &Model) {
+    ui.add_space(ui.available_height() / 3.0);
+    ui.vertical_centered(|ui| match &model.error {
+        Some(error) => {
+            ui.label(
+                RichText::new("pdbtop could not start")
+                    .size(18.0)
+                    .color(TEXT_BRIGHT),
+            );
+            ui.add_space(8.0);
+            ui.label(RichText::new(error).color(TEXT_DIM));
+            restart_as_admin(ui);
+        }
+        None => {
+            ui.spinner();
+            ui.label(RichText::new("Starting...").color(TEXT_DIM));
+        }
+    });
+}
+
+#[cfg(windows)]
+fn restart_as_admin(ui: &mut Ui) {
+    if crate::windows::is_elevated() {
+        return;
+    }
+    ui.add_space(14.0);
+    let button = egui::Button::new(RichText::new("Restart as administrator").color(TEXT_BRIGHT))
+        .fill(ACCENT);
+    if ui.add(button).clicked() && crate::windows::restart_elevated() {
+        std::process::exit(0);
+    }
+}
+
+#[cfg(not(windows))]
+fn restart_as_admin(_ui: &mut Ui) {}
+
+fn empty_note(ui: &mut Ui, text: &str) {
+    ui.add_space(10.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(14.0);
+        ui.label(RichText::new(text).color(TEXT_FAINT));
+    });
+}
+
+fn source_text(file: &Option<String>, line: u32) -> String {
+    match file {
+        Some(file) => {
+            let name = file.rsplit(['\\', '/']).next().unwrap_or(file);
+            format!("{name}:{line}")
+        }
+        None => String::new(),
+    }
+}
+
+fn paint_chip_icon(ui: &Ui, center: Pos2, color: Color32) {
+    let painter = ui.painter();
+    let body = Rect::from_center_size(center, vec2(16.0, 16.0));
+    painter.rect_stroke(body, 2.0, Stroke::new(1.5, color), egui::StrokeKind::Middle);
+    painter.rect_filled(Rect::from_center_size(center, vec2(6.0, 6.0)), 1.0, color);
+    for offset in [-4.0, 0.0, 4.0] {
+        for (from, to) in [
+            (vec2(offset, -8.0), vec2(offset, -11.0)),
+            (vec2(offset, 8.0), vec2(offset, 11.0)),
+            (vec2(-8.0, offset), vec2(-11.0, offset)),
+            (vec2(8.0, offset), vec2(11.0, offset)),
+        ] {
+            painter.line_segment([center + from, center + to], Stroke::new(1.5, color));
+        }
+    }
+}
+
+fn paint_memory_icon(ui: &Ui, center: Pos2, color: Color32) {
+    let painter = ui.painter();
+    for (index, height) in [8.0, 14.0, 11.0, 18.0].iter().enumerate() {
+        let x = center.x - 9.0 + index as f32 * 6.0;
+        let bar = Rect::from_min_max(
+            Pos2::new(x, center.y + 9.0 - height),
+            Pos2::new(x + 4.0, center.y + 9.0),
+        );
+        painter.rect_filled(bar, 1.0, color);
+    }
+}
+
+fn paint_folder_icon(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+    let painter = ui.painter();
+    let body = Rect::from_min_max(rect.min + vec2(1.0, 4.0), rect.max - vec2(1.0, 2.0));
+    painter.rect_filled(
+        Rect::from_min_size(rect.min + vec2(1.0, 2.0), vec2(6.0, 3.0)),
+        1.0,
+        Color32::from_rgb(0xc0, 0x9a, 0x53),
+    );
+    painter.rect_filled(body, 1.5, Color32::from_rgb(0xdc, 0xb6, 0x67));
+}
