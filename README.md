@@ -177,6 +177,26 @@ click a ball to see that thread's details.
 What the threads pass to each other is not visible to a profiler; the map
 shows who hands work to whom.
 
+## Saving a recording
+
+Save in the window writes what was recorded so far (up to the last ten
+minutes) to a `.pdbtop` file. Open it later with Open, or with
+
+```
+pdbtop --open run.pdbtop
+```
+
+The CPU, memory, waits and threads views come back as they were, frozen,
+and a stretch can still be picked on the chart. Function names and source
+lines are stored in the file, so it opens on another machine without the
+PDBs; only the source text needs a source folder there.
+
+Without the window, record for a fixed time and save:
+
+```
+pdbtop --name myapp --heap --waits --seconds 60 --save run.pdbtop
+```
+
 ## Symbols
 
 pdbtop uses DbgHelp, so it looks for PDBs where Visual Studio does: the

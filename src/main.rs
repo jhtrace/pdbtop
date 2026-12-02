@@ -1,6 +1,7 @@
 // No console window on double click; see windows::use_parent_console.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod capture;
 mod demo;
 // The ETW decoders are Windows only; Linux shares the event types.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -94,6 +95,15 @@ struct Args {
     /// Show made-up data to try the screen. Works anywhere, no admin needed.
     #[arg(long)]
     demo: bool,
+
+    /// Save the recording to this file, to look at later with --open.
+    /// With --seconds: records without a window, then saves.
+    #[arg(long, value_name = "FILE")]
+    save: Option<std::path::PathBuf>,
+
+    /// Open a recording saved with --save or the window's Save button.
+    #[arg(long, value_name = "FILE")]
+    open: Option<std::path::PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -117,6 +127,12 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> Result<(), String> {
+    if args.save.is_some() && args.seconds.is_none() {
+        return Err(
+            "--save records without a window, so it needs --seconds. In the window, use Save."
+                .to_string(),
+        );
+    }
     if args.seconds.is_none() && !args.tui {
         return run_window(&args);
     }
@@ -137,7 +153,7 @@ fn run(args: Args) -> Result<(), String> {
         if args.waits {
             system.start_waits(&[])?;
         }
-        return show(&mut system, &options, &args);
+        return show(Box::new(system), &options, &args);
     }
     run_on_this_machine(&options, &args)
 }
@@ -161,16 +177,35 @@ fn run_window(args: &Args) -> Result<(), String> {
         source_maps: args.source_map.clone(),
         period: period(args),
         heap: args.heap,
+        opened: None,
     };
     // Checked here so a bad value is reported before the window opens.
     SourceMap::new(&args.source_map, Vec::new())?;
 
+    if let Some(path) = &args.open {
+        let replay = capture::Replay::open(path)?;
+        let settings = gui::Settings {
+            pid: replay.pid(),
+            heap: replay.has_heap(),
+            opened: path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned()),
+            ..settings
+        };
+        let start: gui::Start =
+            Box::new(move |_: &[String]| Ok(Box::new(replay) as Box<dyn System>));
+        return gui::run(start, settings);
+    }
+
+    // What the window records can be saved with its Save button.
     let demo = args.demo;
     let start: gui::Start = Box::new(move |symbol_folders: &[String]| {
-        if demo {
-            return Ok(Box::new(demo::DemoSystem::new(false)) as Box<dyn System>);
-        }
-        start_profiler(symbol_folders)
+        let system = if demo {
+            Box::new(demo::DemoSystem::new(false)) as Box<dyn System>
+        } else {
+            start_profiler(symbol_folders)?
+        };
+        Ok(Box::new(capture::Taped::new(system, None)) as Box<dyn System>)
     });
     gui::run(start, settings)
 }
@@ -216,7 +251,25 @@ fn folder_args(option: &str, values: &[String]) -> Result<Vec<std::path::PathBuf
         .collect()
 }
 
-fn show(system: &mut dyn System, options: &Options, args: &Args) -> Result<(), String> {
+fn show(system: Box<dyn System>, options: &Options, args: &Args) -> Result<(), String> {
+    let mut system = system;
+    if let Some(path) = &args.save {
+        let mut taped = capture::Taped::new(system, None);
+        let pid = options.filter.pid.or_else(|| {
+            let name = options.filter.name.as_deref()?;
+            let processes = taped.processes();
+            let found = processes
+                .iter()
+                .find(|(_, p)| profile::name_matches(p, name));
+            found.map(|(pid, _)| *pid)
+        });
+        taped.watch(pid);
+        ui::print_report(&mut taped, options, args.seconds.unwrap_or(10), args.top);
+        let seconds = taped.save(path)?;
+        eprintln!("Saved {seconds} s to {}", path.display());
+        return Ok(());
+    }
+    let system = system.as_mut();
     match args.seconds {
         Some(seconds) => ui::print_report(system, options, seconds, args.top),
         None => {
@@ -245,7 +298,7 @@ fn run_on_this_machine(options: &Options, args: &Args) -> Result<(), String> {
     if args.waits {
         system.start_waits(&windows::find_filter_pids(&options.filter)?)?;
     }
-    show(&mut system, options, args)
+    show(Box::new(system), options, args)
 }
 
 #[cfg(target_os = "linux")]
@@ -257,8 +310,8 @@ fn run_on_this_machine(options: &Options, args: &Args) -> Result<(), String> {
         .iter()
         .map(|folder| folder.display().to_string())
         .collect();
-    let mut system = linux::LinuxSystem::start(&symbol_folders)?;
-    show(&mut system, options, args)
+    let system = linux::LinuxSystem::start(&symbol_folders)?;
+    show(Box::new(system), options, args)
 }
 
 #[cfg(target_os = "macos")]
@@ -276,8 +329,8 @@ fn run_on_this_machine(options: &Options, args: &Args) -> Result<(), String> {
         .iter()
         .map(|folder| folder.display().to_string())
         .collect();
-    let mut system = macos::MacSystem::start(&symbol_folders, &options.filter)?;
-    show(&mut system, options, args)
+    let system = macos::MacSystem::start(&symbol_folders, &options.filter)?;
+    show(Box::new(system), options, args)
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]

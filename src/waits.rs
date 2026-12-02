@@ -71,7 +71,7 @@ pub struct WaitKey {
     pub waker: Option<(u32, Vec<u64>)>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WaitStats {
     pub count: u64,
     pub total: u64,
@@ -93,7 +93,7 @@ impl WaitStats {
 }
 
 /// What one thread of a watched process did.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ThreadStats {
     pub pid: u32,
     /// Time on a CPU.
@@ -127,7 +127,7 @@ pub struct WaitTick {
 }
 
 impl WaitTick {
-    fn merge(&mut self, other: &WaitTick) {
+    pub fn merge(&mut self, other: &WaitTick) {
         for (key, stats) in &other.waits {
             self.waits.entry(key.clone()).or_default().merge(stats);
         }

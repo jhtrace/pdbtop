@@ -112,7 +112,10 @@ impl eframe::App for App {
             return;
         }
 
-        if ui.input(|i| i.key_pressed(egui::Key::Space)) && !ui.ctx().egui_wants_keyboard_input() {
+        if ui.input(|i| i.key_pressed(egui::Key::Space))
+            && !ui.ctx().egui_wants_keyboard_input()
+            && model.opened.is_none()
+        {
             self.send(Command::Pause(!model.paused));
         }
 
@@ -437,36 +440,9 @@ impl App {
         // Editor-style actions on the right of the tab bar, right to left:
         // pause, reset, and how much time the table covers.
         let mut right = bar.right() - 8.0;
-        let pause = if model.paused { "Resume" } else { "Pause" };
-        if bar_action(
-            ui,
-            bar,
-            &mut right,
-            pause,
-            model.paused,
-            "Freeze the numbers (Space)",
-        ) {
-            self.send(Command::Pause(!model.paused));
-        }
-        if bar_action(
-            ui,
-            bar,
-            &mut right,
-            "Record",
-            false,
-            "Measure without showing anything, then look at the results",
-        ) {
-            self.send(Command::Record(true));
-        }
-        if bar_action(
-            ui,
-            bar,
-            &mut right,
-            "Reset",
-            false,
-            "Forget what was counted and start again from now",
-        ) {
-            self.send(Command::Reset);
+        // A saved recording that was opened can only be looked at.
+        if model.opened.is_none() {
+            self.recording_actions(ui, bar, &mut right, model);
         }
         right -= 12.0;
         for (period, label, tip) in [
@@ -481,6 +457,64 @@ impl App {
             if bar_action(ui, bar, &mut right, label, model.period == period, tip) {
                 self.send(Command::SetPeriod(period));
             }
+        }
+    }
+
+    /// Pause, Save, Open, Record and Reset, right to left.
+    fn recording_actions(&self, ui: &mut Ui, bar: Rect, right: &mut f32, model: &Model) {
+        let pause = if model.paused { "Resume" } else { "Pause" };
+        if bar_action(
+            ui,
+            bar,
+            right,
+            pause,
+            model.paused,
+            "Freeze the numbers (Space)",
+        ) {
+            self.send(Command::Pause(!model.paused));
+        }
+        if bar_action(
+            ui,
+            bar,
+            right,
+            "Save",
+            false,
+            "Save what was recorded to a file, to open later (pdbtop --open)",
+        ) && let Some(path) = save_path()
+        {
+            self.send(Command::Save(path));
+        }
+        if cfg!(windows)
+            && bar_action(
+                ui,
+                bar,
+                right,
+                "Open",
+                false,
+                "Open a saved recording in a new window",
+            )
+        {
+            open_recording();
+        }
+        if bar_action(
+            ui,
+            bar,
+            right,
+            "Record",
+            false,
+            "Measure without showing anything, then look at the results",
+        ) {
+            self.send(Command::Record(true));
+        }
+        if bar_action(
+            ui,
+            bar,
+            right,
+            "Reset",
+            false,
+            "Forget what was counted and start again from now",
+        ) {
+            self.send(Command::Reset);
         }
     }
 
@@ -587,7 +621,7 @@ impl App {
                 .color(TEXT_DIM),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Stop recording").clicked() {
+                if model.opened.is_none() && ui.button("Stop recording").clicked() {
                     self.send(Command::TrackHeap(false));
                 }
             });
@@ -673,7 +707,7 @@ impl App {
                 .color(TEXT_DIM),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Stop recording").clicked() {
+                if model.opened.is_none() && ui.button("Stop recording").clicked() {
                     self.send(Command::TrackWaits(false));
                 }
             });
@@ -744,7 +778,7 @@ impl App {
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if recording {
-                    if ui.button("Stop recording").clicked() {
+                    if model.opened.is_none() && ui.button("Stop recording").clicked() {
                         self.send(Command::TrackWaits(false));
                     }
                 } else if ui
@@ -1621,9 +1655,18 @@ fn status_bar(ui: &mut Ui, model: &Model) {
                 megabytes(model.heap_held)
             )));
         }
+        if let Some(message) = &model.save_message {
+            ui.add_space(14.0);
+            ui.label(white(message.clone()));
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(10.0);
             ui.label(white(match model.period {
+                Period::All if model.opened.is_some() => format!(
+                    "{}  {}",
+                    model.opened.as_deref().unwrap_or_default(),
+                    clock(model.seconds)
+                ),
                 Period::All if model.recorded => format!("recorded  {}", clock(model.seconds)),
                 Period::All => format!("everything since start  {}", clock(model.seconds)),
                 Period::Last(seconds) => format!("last {seconds} s"),
@@ -1634,6 +1677,38 @@ fn status_bar(ui: &mut Ui, model: &Model) {
             }));
         });
     });
+}
+
+/// Where to save a recording: picked in a dialog on Windows, else a new
+/// file in the current folder.
+fn save_path() -> Option<std::path::PathBuf> {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let name = format!("pdbtop-{seconds}.pdbtop");
+    #[cfg(windows)]
+    return rfd::FileDialog::new()
+        .set_file_name(&name)
+        .add_filter("pdbtop recording", &["pdbtop"])
+        .save_file();
+    #[cfg(not(windows))]
+    Some(std::path::PathBuf::from(name))
+}
+
+/// Picks a saved recording and opens it in a new window, so the live
+/// one keeps running.
+fn open_recording() {
+    #[cfg(windows)]
+    if let Some(path) = rfd::FileDialog::new()
+        .add_filter("pdbtop recording", &["pdbtop"])
+        .pick_file()
+        && let Ok(exe) = std::env::current_exe()
+    {
+        let _ = std::process::Command::new(exe)
+            .arg("--open")
+            .arg(path)
+            .spawn();
+    }
 }
 
 /// A button in the tab bar, placed left of `right`, which moves past it.
