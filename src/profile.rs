@@ -16,7 +16,7 @@ const KERNEL_START: u64 = 0xFFFF_8000_0000_0000;
 /// Name used for samples that never left kernel code.
 pub const KERNEL_FUNCTION: &str = "[kernel]";
 
-fn is_kernel(address: u64) -> bool {
+pub fn is_kernel(address: u64) -> bool {
     address >= KERNEL_START
 }
 
@@ -156,21 +156,24 @@ pub struct Filter {
 }
 
 impl Filter {
-    fn matches(&self, pid: u32, resolver: &mut dyn Resolver) -> bool {
+    pub fn matches(&self, pid: u32, resolver: &mut dyn Resolver) -> bool {
         if let Some(wanted) = self.pid
             && pid != wanted
         {
             return false;
         }
-        if let Some(wanted) = &self.name {
-            let name = resolver.process_name(pid);
-            let with_exe = format!("{wanted}.exe");
-            if !name.eq_ignore_ascii_case(wanted) && !name.eq_ignore_ascii_case(&with_exe) {
-                return false;
-            }
+        if let Some(wanted) = &self.name
+            && !name_matches(&resolver.process_name(pid), wanted)
+        {
+            return false;
         }
         true
     }
+}
+
+/// `app` and `app.exe` both match `App.exe`.
+pub fn name_matches(name: &str, wanted: &str) -> bool {
+    name.eq_ignore_ascii_case(wanted) || name.eq_ignore_ascii_case(&format!("{wanted}.exe"))
 }
 
 /// One line of the table: a function in a process.

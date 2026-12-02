@@ -1,4 +1,4 @@
-//! Decoding of the two kernel events pdbtop listens to.
+//! Decoding of the kernel events pdbtop listens to.
 //!
 //! Both are classic (MOF) kernel events. Their payload layout is fixed and
 //! documented, so we read the bytes directly instead of going through TDH.
@@ -47,6 +47,78 @@ pub fn parse_stack_walk(data: &[u8], pointer_size: usize) -> Option<StackWalk> {
         thread_id,
         frames,
     })
+}
+
+/// An event from the `Microsoft-Windows-Heap` provider.
+#[derive(Debug, PartialEq)]
+pub enum HeapEvent {
+    Alloc {
+        heap: u64,
+        address: u64,
+        size: u64,
+    },
+    Realloc {
+        heap: u64,
+        old_address: u64,
+        new_address: u64,
+        new_size: u64,
+    },
+    Free {
+        heap: u64,
+        address: u64,
+    },
+    /// The whole heap went away, and every block in it.
+    Destroy {
+        heap: u64,
+    },
+}
+
+pub const HEAP_ALLOC_OPCODE: u8 = 33;
+pub const HEAP_REALLOC_OPCODE: u8 = 34;
+pub const HEAP_DESTROY_OPCODE: u8 = 35;
+pub const HEAP_FREE_OPCODE: u8 = 36;
+
+/// Layouts, all pointer sized fields:
+/// - Alloc:   HeapHandle, AllocSize, AllocAddress
+/// - Realloc: HeapHandle, NewAllocAddress, OldAllocAddress, NewAllocSize, OldAllocSize
+/// - Destroy: HeapHandle
+/// - Free:    HeapHandle, FreeAddress
+pub fn parse_heap_event(opcode: u8, data: &[u8], pointer_size: usize) -> Option<HeapEvent> {
+    let field = |index: usize| {
+        let start = index * pointer_size;
+        data.get(start..start + pointer_size)
+            .map(|chunk| read_pointer(chunk, pointer_size))
+    };
+    match opcode {
+        HEAP_ALLOC_OPCODE => Some(HeapEvent::Alloc {
+            heap: field(0)?,
+            size: field(1)?,
+            address: field(2)?,
+        }),
+        HEAP_REALLOC_OPCODE => Some(HeapEvent::Realloc {
+            heap: field(0)?,
+            new_address: field(1)?,
+            old_address: field(2)?,
+            new_size: field(3)?,
+        }),
+        HEAP_DESTROY_OPCODE => Some(HeapEvent::Destroy { heap: field(0)? }),
+        HEAP_FREE_OPCODE => Some(HeapEvent::Free {
+            heap: field(0)?,
+            address: field(1)?,
+        }),
+        _ => None,
+    }
+}
+
+/// The stack ETW attaches to an event when asked for one
+/// (`EVENT_EXTENDED_ITEM_STACK_TRACE64`): a u64 match id, then one u64 per
+/// frame, innermost first.
+pub fn parse_stack_trace64(data: &[u8]) -> Vec<u64> {
+    data.get(8..)
+        .unwrap_or_default()
+        .chunks_exact(8)
+        .map(|chunk| read_pointer(chunk, 8))
+        .collect()
 }
 
 fn read_u32(data: &[u8], offset: usize) -> Option<u32> {
@@ -111,6 +183,54 @@ mod tests {
 
         let stack = parse_stack_walk(&data, 8).unwrap();
         assert_eq!(stack.frames, vec![0x1000]);
+    }
+
+    #[test]
+    fn reads_heap_events() {
+        let pointers =
+            |values: &[u64]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+
+        let alloc = pointers(&[0x100, 64, 0x2000]);
+        assert_eq!(
+            parse_heap_event(HEAP_ALLOC_OPCODE, &alloc, 8),
+            Some(HeapEvent::Alloc {
+                heap: 0x100,
+                address: 0x2000,
+                size: 64
+            })
+        );
+
+        let realloc = pointers(&[0x100, 0x3000, 0x2000, 128, 64]);
+        assert_eq!(
+            parse_heap_event(HEAP_REALLOC_OPCODE, &realloc, 8),
+            Some(HeapEvent::Realloc {
+                heap: 0x100,
+                old_address: 0x2000,
+                new_address: 0x3000,
+                new_size: 128
+            })
+        );
+
+        let free = pointers(&[0x100, 0x3000]);
+        assert_eq!(
+            parse_heap_event(HEAP_FREE_OPCODE, &free, 8),
+            Some(HeapEvent::Free {
+                heap: 0x100,
+                address: 0x3000
+            })
+        );
+
+        assert_eq!(parse_heap_event(HEAP_ALLOC_OPCODE, &free, 8), None);
+        assert_eq!(parse_heap_event(99, &alloc, 8), None);
+    }
+
+    #[test]
+    fn reads_attached_stack() {
+        let mut data = 7u64.to_le_bytes().to_vec();
+        data.extend_from_slice(&0x1000u64.to_le_bytes());
+        data.extend_from_slice(&0x2000u64.to_le_bytes());
+        assert_eq!(parse_stack_trace64(&data), vec![0x1000, 0x2000]);
+        assert!(parse_stack_trace64(&[1, 2]).is_empty());
     }
 
     #[test]

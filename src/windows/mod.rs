@@ -1,32 +1,60 @@
 //! Everything that only works on Windows.
 
-mod etw;
+mod cpu;
+mod heap;
 mod process;
+mod session;
 mod symbols;
 
 use std::collections::HashMap;
 
-use crate::profile::{Location, Resolver, Tick};
+use crate::memory::HeapSnapshot;
+use crate::profile::{Filter, Location, Resolver, Tick};
 use crate::ui::{Memory, System};
 
 pub use process::is_elevated;
 
 pub struct WindowsSystem {
-    session: etw::Session,
+    cpu: cpu::CpuSession,
+    heap: Option<heap::HeapSession>,
     symbols: symbols::Symbols,
     names: HashMap<u32, String>,
 }
 
 impl WindowsSystem {
-    pub fn start(symbol_paths: &[String]) -> Result<Self, String> {
+    /// With `heap`, also traces heap allocations of the processes picked
+    /// by `filter`, which must name at least one running process.
+    pub fn start(symbol_paths: &[String], filter: &Filter, heap: bool) -> Result<Self, String> {
         process::enable_profile_privilege()?;
-        let session = etw::Session::start()?;
+        let cpu = cpu::CpuSession::start()?;
+        let heap = if heap {
+            Some(heap::HeapSession::start(&heap_pids(filter)?)?)
+        } else {
+            None
+        };
         Ok(WindowsSystem {
-            session,
+            cpu,
+            heap,
             symbols: symbols::Symbols::new(symbol_paths),
             names: HashMap::new(),
         })
     }
+}
+
+fn heap_pids(filter: &Filter) -> Result<Vec<u32>, String> {
+    let pids = match (filter.pid, &filter.name) {
+        (Some(pid), _) => vec![pid],
+        (None, Some(name)) => process::find_pids(name),
+        (None, None) => return Err("--heap needs --name or --pid".to_string()),
+    };
+    if pids.len() > heap::MAX_PIDS {
+        return Err(format!(
+            "--heap can watch at most {} processes and {} match; use --pid",
+            heap::MAX_PIDS,
+            pids.len()
+        ));
+    }
+    Ok(pids)
 }
 
 impl Resolver for WindowsSystem {
@@ -49,10 +77,16 @@ impl Resolver for WindowsSystem {
 
 impl System for WindowsSystem {
     fn take_tick(&mut self) -> Tick {
-        self.session.take_tick()
+        self.cpu.take_tick()
     }
 
     fn memory(&mut self, pid: u32) -> Option<Memory> {
         process::memory(pid)
+    }
+
+    fn heap_snapshot(&mut self) -> Option<HeapSnapshot> {
+        let heap = self.heap.as_ref()?;
+        let snapshot = heap.ledger().snapshot();
+        Some(snapshot)
     }
 }

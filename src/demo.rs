@@ -1,6 +1,8 @@
 //! `pdbtop --demo`: made-up samples, so the screen can be tried on any
 //! machine without admin rights. Also used to test the screen itself.
 
+use crate::events::HeapEvent;
+use crate::memory::{HeapLedger, HeapSnapshot};
 use crate::profile::{Location, Resolver, Tick};
 use crate::ui::{Memory, System};
 
@@ -14,15 +16,53 @@ const FUNCTIONS: &[(u64, &str, &str, u32)] = &[
     (0x3000, "Hash::Update", r"C:\src\demo\hash.cpp", 31),
     (0x4000, "Scanner::ScanFile", r"C:\src\demo\scanner.cpp", 57),
     (0x5000, "main", r"C:\src\demo\main.cpp", 12),
+    (0x6000, "Cache::Insert", r"C:\src\demo\cache.cpp", 40),
+    (
+        0x7000,
+        "malloc",
+        r"minkernel\crts\ucrt\src\appcrt\heap\malloc.cpp",
+        25,
+    ),
 ];
 
 pub struct DemoSystem {
     second: u64,
+    heap: Option<HeapLedger>,
+    next_address: u64,
 }
 
 impl DemoSystem {
-    pub fn new() -> Self {
-        DemoSystem { second: 0 }
+    pub fn new(heap: bool) -> Self {
+        DemoSystem {
+            second: 0,
+            heap: heap.then(HeapLedger::default),
+            next_address: 0x1_0000_0000,
+        }
+    }
+
+    /// The cache keeps everything (a slow leak); the parser frees half.
+    fn allocate(&mut self) {
+        let Some(ledger) = &mut self.heap else {
+            return;
+        };
+        for index in 0..40u64 {
+            let address = self.next_address;
+            self.next_address += 0x1000;
+            let (size, frames) = if index % 4 == 0 {
+                (64 * 1024, vec![0x7000, 0x6003, 0x4001, 0x5000])
+            } else {
+                (2 * 1024, vec![0x7000, 0x2008, 0x4001, 0x5000])
+            };
+            let event = HeapEvent::Alloc {
+                heap: 1,
+                address,
+                size,
+            };
+            ledger.apply(DEMO_PID, event, frames);
+            if index % 4 != 0 && index % 2 == 0 {
+                ledger.apply(DEMO_PID, HeapEvent::Free { heap: 1, address }, Vec::new());
+            }
+        }
     }
 }
 
@@ -34,7 +74,12 @@ impl Resolver for DemoSystem {
         match entry {
             Some((start, function, file, line)) => Location {
                 function: function.to_string(),
-                module: "demo.exe".to_string(),
+                module: if *start == 0x7000 {
+                    "ucrtbase.dll"
+                } else {
+                    "demo.exe"
+                }
+                .to_string(),
                 file: Some(file.to_string()),
                 line: line + (address - start) as u32,
             },
@@ -60,6 +105,7 @@ impl Resolver for DemoSystem {
 impl System for DemoSystem {
     fn take_tick(&mut self) -> Tick {
         self.second += 1;
+        self.allocate();
         // The hash share grows and shrinks so the table visibly moves.
         let wave = self.second % 10;
         let stacks: &[(&[u64], u64)] = &[
@@ -89,6 +135,10 @@ impl System for DemoSystem {
             working_set: 240 * 1024 * 1024,
         })
     }
+
+    fn heap_snapshot(&mut self) -> Option<HeapSnapshot> {
+        self.heap.as_ref().map(HeapLedger::snapshot)
+    }
 }
 
 #[cfg(test)]
@@ -98,7 +148,7 @@ mod tests {
 
     #[test]
     fn demo_top_row_is_the_token_reader() {
-        let mut system = DemoSystem::new();
+        let mut system = DemoSystem::new(false);
         let mut window = Window::new(3);
         for _ in 0..3 {
             window.push(system.take_tick());
@@ -106,5 +156,18 @@ mod tests {
         let report = build_report(&window, &Filter::default(), &mut system);
         assert_eq!(report.rows[0].function, "Parser::ReadToken");
         assert_eq!(report.rows[0].line, 90);
+    }
+
+    #[test]
+    fn demo_heap_blames_the_cache() {
+        use crate::memory::build_heap_report;
+
+        let mut system = DemoSystem::new(true);
+        system.take_tick();
+        let snapshot = system.heap_snapshot().unwrap();
+        let rows = build_heap_report(&snapshot, &Filter::default(), &mut system);
+        assert_eq!(rows[0].function, "Cache::Insert");
+        assert_eq!(rows[0].live_bytes, 10 * 64 * 1024);
+        assert_eq!(rows[1].function, "Parser::Parse");
     }
 }

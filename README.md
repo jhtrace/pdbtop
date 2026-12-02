@@ -28,6 +28,7 @@ then:
 pdbtop                      every process on the machine
 pdbtop --name myapp         only myapp.exe
 pdbtop --pid 1234           only process 1234
+pdbtop --name myapp --heap  also show which call stacks hold heap memory
 pdbtop --name myapp --seconds 10    sample for 10 seconds, print a text report
 pdbtop --demo               made-up data, to try the screen without admin rights
 ```
@@ -44,7 +45,44 @@ user function that made the call, because that is the code you can change.
 Samples that never reached user code show as `[kernel]`.
 
 Keys: arrows to move, Enter for call stacks and source, Esc to go back,
-`p` to pause, `q` to quit.
+`m` to switch between CPU and memory (with `--heap`), `p` to pause, `q` to quit.
+
+## Memory: who holds it
+
+```
+pdbtop --name myapp --heap
+```
+
+With `--heap`, pdbtop records every heap allocation and free in the
+chosen process together with its call stack, and keeps a running total of
+the bytes each call stack still holds:
+
+```
+HELD        BLOCKS    ALLOCS    FUNCTION          SOURCE            PROCESS
+48.0 MB     768       768       Cache::Insert     cache.cpp:43      myapp.exe (4242)
+ 2.1 MB     1100      9310      Parser::Parse     parser.cpp:148    myapp.exe (4242)
+```
+
+- `HELD` bytes allocated by this function and not freed yet.
+- `BLOCKS` how many allocations that is.
+- `ALLOCS` every allocation from this function since pdbtop started.
+
+The function shown is the first frame that is your code: `malloc`,
+`operator new`, `HeapAlloc` and the standard library's containers are
+stepped over, so a `std::vector` growing inside `Cache::Insert` is charged
+to `Cache::Insert`. Enter shows the full call stacks.
+
+What to keep in mind:
+
+- Only allocations made after pdbtop started are counted. Memory the
+  program allocated earlier is not in the table.
+- Every allocation now writes an event and walks the stack, so the
+  program runs slower while `--heap` is on, noticeably so if it allocates
+  a lot. The CPU view stays as light as before.
+- It covers the Windows heap, which is what `malloc`, `new` and
+  `HeapAlloc` use. Memory taken directly with `VirtualAlloc` or by custom
+  allocators that do not use the heap is not counted.
+- At most 8 processes can be watched at once.
 
 ## Symbols
 
@@ -80,7 +118,6 @@ on Ctrl+C and when the console window is closed.
 
 - x64 Windows 10 or later.
 - Native code only. .NET and other JIT code show as raw addresses.
-- No memory allocation tracking yet; memory is per-process totals.
 - A process that exits before pdbtop has seen it may show raw addresses.
 
 ## Building

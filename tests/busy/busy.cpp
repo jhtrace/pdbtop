@@ -1,11 +1,17 @@
-// A small program that keeps one CPU busy in a known function, so CI can
-// check that pdbtop finds it and points at the right file.
+// A small program with known hot spots, so CI can check that pdbtop
+// finds them and points at the right file.
 //
-// Build with symbols:  cl /nologo /O2 /Zi busy.cpp /link /DEBUG
+//   busy.exe 30          keeps one CPU busy in burn_cpu for 30 seconds
+//   busy.exe 30 memory   also keeps allocating in keep_buffers
+//
+// Build with symbols:  cl /nologo /O2 /Zi /EHsc busy.cpp /link /DEBUG
 
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <thread>
+#include <vector>
 
 volatile unsigned long long g_sink;
 
@@ -18,13 +24,42 @@ __declspec(noinline) unsigned long long burn_cpu(unsigned long long rounds)
     return value;
 }
 
+// Holds on to everything it allocates, like a cache that never evicts.
+static std::vector<char*> g_kept;
+
+__declspec(noinline) void keep_buffers()
+{
+    char* buffer = new char[64 * 1024];
+    std::memset(buffer, 1, 64 * 1024);
+    g_kept.push_back(buffer);
+}
+
+// Allocates and frees right away. Should not show up as held memory.
+__declspec(noinline) void churn()
+{
+    char* buffer = static_cast<char*>(std::malloc(4096));
+    buffer[0] = 1;
+    g_sink = buffer[0];
+    std::free(buffer);
+}
+
 int main(int argc, char** argv)
 {
     int seconds = argc > 1 ? std::atoi(argv[1]) : 30;
+    bool memory = argc > 2 && std::strcmp(argv[2], "memory") == 0;
+
     auto end = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
     while (std::chrono::steady_clock::now() < end) {
-        g_sink = burn_cpu(10000000);
+        if (memory) {
+            keep_buffers();
+            for (int i = 0; i < 20; ++i) {
+                churn();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        } else {
+            g_sink = burn_cpu(10000000);
+        }
     }
-    std::printf("done\n");
+    std::printf("done, kept %zu buffers\n", g_kept.size());
     return 0;
 }
