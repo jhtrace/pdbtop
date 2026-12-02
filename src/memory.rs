@@ -87,6 +87,10 @@ pub struct HeapSnapshot {
     pub stacks: Vec<StackTotals>,
     /// Allocations not tracked because a limit was reached.
     pub dropped: u64,
+    /// Heap events received, and allocations that got their call stack,
+    /// so an empty table can say why it is empty.
+    pub events: u64,
+    pub stacks_matched: u64,
 }
 
 #[derive(Default)]
@@ -137,6 +141,7 @@ impl HeapLedger {
         HeapSnapshot {
             stacks: self.stacks.clone(),
             dropped: self.dropped,
+            ..HeapSnapshot::default()
         }
     }
 
@@ -227,12 +232,15 @@ pub struct HeapRecorder {
     /// (thread, timestamp) of an allocation -> (process, address).
     waiting: HashMap<(u32, u64), (u32, u64)>,
     pending: Option<StackWalk>,
+    events: u64,
+    stacks_matched: u64,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 impl HeapRecorder {
     pub fn add_event(&mut self, pid: u32, thread_id: u32, timestamp: u64, event: HeapEvent) {
         self.flush_pending();
+        self.events += 1;
         let new_block = match &event {
             HeapEvent::Alloc { address, .. } => Some(*address),
             HeapEvent::Realloc { new_address, .. } => Some(*new_address),
@@ -261,7 +269,11 @@ impl HeapRecorder {
 
     pub fn snapshot(&mut self) -> HeapSnapshot {
         self.flush_pending();
-        self.ledger.snapshot()
+        HeapSnapshot {
+            events: self.events,
+            stacks_matched: self.stacks_matched,
+            ..self.ledger.snapshot()
+        }
     }
 
     fn flush_pending(&mut self) {
@@ -269,6 +281,7 @@ impl HeapRecorder {
             return;
         };
         if let Some((pid, address)) = self.waiting.remove(&(stack.thread_id, stack.timestamp)) {
+            self.stacks_matched += 1;
             self.ledger.set_stack(pid, address, stack.frames);
         }
     }

@@ -23,6 +23,7 @@ pub struct WindowsSystem {
     waits: Option<waits::WaitSession>,
     symbols: symbols::Symbols,
     names: HashMap<u32, String>,
+    bits_32: HashMap<u32, bool>,
 }
 
 impl WindowsSystem {
@@ -42,6 +43,7 @@ impl WindowsSystem {
             waits: None,
             symbols: symbols::Symbols::new(symbol_paths),
             names: HashMap::new(),
+            bits_32: HashMap::new(),
         })
     }
 }
@@ -112,6 +114,22 @@ impl System for WindowsSystem {
         self.heap = None;
         self.heap = Some(heap::HeapSession::start(pids)?);
         Ok(())
+    }
+
+    fn is_32_bit(&mut self, pid: u32) -> bool {
+        // Asked for every listed process each second, so remembered like
+        // the names above.
+        if self.bits_32.len() > 4096 {
+            self.bits_32.clear();
+        }
+        *self
+            .bits_32
+            .entry(pid)
+            .or_insert_with(|| process::is_32_bit(pid))
+    }
+
+    fn is_protected(&mut self, pid: u32) -> bool {
+        process::is_protected(pid)
     }
 
     fn stop_heap(&mut self) {
