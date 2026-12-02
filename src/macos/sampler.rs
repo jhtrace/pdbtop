@@ -33,6 +33,9 @@ struct Shared {
     pids: Vec<u32>,
     stacks: HashMap<(u32, Vec<u64>), u64>,
     busy: u64,
+    /// Sampling rounds done. Stopping threads takes time, so there can be
+    /// fewer than one per millisecond.
+    rounds: u64,
     /// Processes that could not be opened, for the error message.
     refused: Vec<u32>,
 }
@@ -42,7 +45,6 @@ pub struct Sampler {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     cpus: u64,
-    last_tick: Instant,
     last_load: Option<[u32; 4]>,
 }
 
@@ -60,7 +62,6 @@ impl Sampler {
             stop,
             thread: Some(thread),
             cpus: std::thread::available_parallelism().map_or(1, |n| n.get() as u64),
-            last_tick: Instant::now(),
             last_load: cpu_load(),
         }
     }
@@ -75,16 +76,16 @@ impl Sampler {
     }
 
     pub fn take_tick(&mut self) -> Tick {
-        let (stacks, busy) = {
+        let (stacks, busy, rounds) = {
             let mut shared = lock(&self.shared);
             (
                 std::mem::take(&mut shared.stacks),
                 std::mem::take(&mut shared.busy),
+                std::mem::take(&mut shared.rounds),
             )
         };
-        let elapsed = self.last_tick.elapsed();
-        self.last_tick = Instant::now();
-        let samples = (elapsed.as_nanos() / PERIOD.as_nanos()) as u64 * self.cpus;
+        // Each round looked at every CPU once, as far as shares go.
+        let samples = rounds * self.cpus;
 
         // How busy the whole machine was comes from the kernel's tick
         // counters, since only the watched processes are sampled.
@@ -175,6 +176,7 @@ fn run(shared: &Mutex<Shared>, stop: &AtomicBool) {
                 shared.busy += 1;
             }
             shared.refused = refused_at.keys().copied().collect();
+            shared.rounds += 1;
         }
 
         next += PERIOD;

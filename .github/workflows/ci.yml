@@ -165,7 +165,8 @@ jobs:
 
       - name: Build the busy test program
         run: |
-          clang++ -std=c++17 -O2 -g -o tests/busy/busy tests/busy/busy.cpp
+          clang++ -std=c++17 -O2 -g -c -o tests/busy/busy.o tests/busy/busy.cpp
+          clang++ -o tests/busy/busy tests/busy/busy.o
           dsymutil tests/busy/busy
 
       - name: Find the busy function with pdbtop
