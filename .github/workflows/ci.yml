@@ -31,7 +31,7 @@ jobs:
         run: |
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
           $vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
-          cmd /c "`"$vcvars`" >nul && cd tests\busy && cl /nologo /O2 /Zi busy.cpp /link /DEBUG"
+          cmd /c "`"$vcvars`" >nul && cd tests\busy && cl /nologo /O2 /Zi /EHsc busy.cpp /link /DEBUG"
           if (-not (Test-Path tests\busy\busy.pdb)) { throw "busy.pdb was not created" }
 
       - name: Find the busy function with pdbtop
@@ -46,8 +46,23 @@ jobs:
           if ($first -notmatch "burn_cpu") { throw "expected burn_cpu as the hottest function, got: $first" }
           if ($first -notmatch "busy.cpp:") { throw "expected a source line in busy.cpp, got: $first" }
 
+      - name: Find the code holding heap memory with pdbtop --heap
+        shell: pwsh
+        run: |
+          $busy = Start-Process -FilePath tests\busy\busy.exe -ArgumentList 30, memory -PassThru
+          Start-Sleep -Seconds 2
+          .\target\release\pdbtop.exe --name busy --heap --seconds 6 --top 5 | Tee-Object -FilePath heap.txt
+          Stop-Process -Id $busy.Id -ErrorAction SilentlyContinue
+
+          $lines = Get-Content heap.txt
+          $start = [array]::IndexOf($lines, ($lines | Where-Object { $_ -match "^\s+HELD" } | Select-Object -First 1))
+          if ($start -lt 0) { throw "no heap table in the report" }
+          $first = $lines[$start + 1]
+          if ($first -notmatch "keep_buffers") { throw "expected keep_buffers to hold the most memory, got: $first" }
+          if ($first -notmatch "busy.cpp:") { throw "expected a source line in busy.cpp, got: $first" }
+
       - name: Demo mode runs
-        run: .\target\release\pdbtop.exe --demo --seconds 2
+        run: .\target\release\pdbtop.exe --demo --heap --seconds 2
 
   linux:
     runs-on: ubuntu-latest

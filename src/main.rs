@@ -2,6 +2,7 @@ mod demo;
 // The event decoders are only called from the Windows ETW code.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod events;
+mod memory;
 mod profile;
 mod source;
 mod text;
@@ -50,6 +51,12 @@ struct Args {
     #[arg(long, default_value_t = 25)]
     top: usize,
 
+    /// Also record every heap allocation of the --name or --pid process
+    /// with its call stack, to see which code holds memory. Slows that
+    /// process down while it runs.
+    #[arg(long)]
+    heap: bool,
+
     /// Show made-up data to try the screen. Works anywhere, no admin needed.
     #[arg(long)]
     demo: bool,
@@ -77,7 +84,7 @@ fn run(args: Args) -> Result<(), String> {
     };
 
     if args.demo {
-        let mut system = demo::DemoSystem::new();
+        let mut system = demo::DemoSystem::new(args.heap);
         return show(&mut system, &options, &args);
     }
     run_on_this_machine(&options, &args)
@@ -99,7 +106,7 @@ fn run_on_this_machine(options: &Options, args: &Args) -> Result<(), String> {
                 .to_string(),
         );
     }
-    let mut system = windows::WindowsSystem::start(&args.symbol_paths)?;
+    let mut system = windows::WindowsSystem::start(&args.symbol_paths, &options.filter, args.heap)?;
     show(&mut system, options, args)
 }
 

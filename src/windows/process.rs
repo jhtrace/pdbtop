@@ -9,6 +9,9 @@ use windows_sys::Win32::Security::{
     SE_PRIVILEGE_ENABLED, SE_SYSTEM_PROFILE_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION,
     TOKEN_PRIVILEGES, TOKEN_QUERY, TokenElevation,
 };
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
@@ -18,6 +21,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::symbols::from_wide;
+use crate::profile::name_matches;
 use crate::text::printable;
 use crate::ui::Memory;
 
@@ -132,4 +136,27 @@ pub fn memory(pid: u32) -> Option<Memory> {
             working_set: counters.WorkingSetSize as u64,
         })
     }
+}
+
+/// Ids of the running processes whose exe name matches `wanted`.
+pub fn find_pids(wanted: &str) -> Vec<u32> {
+    let mut pids = Vec::new();
+    // SAFETY: plain Win32 calls; the snapshot handle is closed by `Handle`.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot.is_null() || snapshot as isize == -1 {
+            return pids;
+        }
+        let snapshot = Handle(snapshot);
+        let mut entry: PROCESSENTRY32W = mem::zeroed();
+        entry.dwSize = mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snapshot.0, &mut entry) != 0;
+        while more {
+            if name_matches(&from_wide(&entry.szExeFile), wanted) {
+                pids.push(entry.th32ProcessID);
+            }
+            more = Process32NextW(snapshot.0, &mut entry) != 0;
+        }
+    }
+    pids
 }

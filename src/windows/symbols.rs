@@ -22,7 +22,7 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
 };
 
-use super::etw::wide;
+use super::session::wide;
 use crate::profile::Location;
 use crate::text::printable;
 

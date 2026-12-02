@@ -10,6 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Row as TableRow, Table, TableState};
 use ratatui::{DefaultTerminal, Frame};
 
+use crate::memory::{HeapRow, HeapSnapshot, build_heap_report, heap_call_paths};
 use crate::profile::{
     CallPath, Filter, KERNEL_FUNCTION, Location, Report, Resolver, Row, Tick, Window, build_report,
     call_paths,
@@ -26,6 +27,8 @@ pub struct Memory {
 pub trait System: Resolver {
     fn take_tick(&mut self) -> Tick;
     fn memory(&mut self, pid: u32) -> Option<Memory>;
+    /// The heap call stacks seen so far, or None when `--heap` is off.
+    fn heap_snapshot(&mut self) -> Option<HeapSnapshot>;
 }
 
 pub struct Options {
@@ -49,7 +52,15 @@ pub fn print_report(system: &mut dyn System, options: &Options, seconds: u64, to
         window.push(system.take_tick());
     }
 
-    let report = build_report(&window, &options.filter, system);
+    print_cpu_report(&window, system, options, top);
+    if let Some(snapshot) = system.heap_snapshot() {
+        println!();
+        print_heap_report(&snapshot, system, options, top);
+    }
+}
+
+fn print_cpu_report(window: &Window, system: &mut dyn System, options: &Options, top: usize) {
+    let report = build_report(window, &options.filter, system);
     println!(
         "CPU busy {:.1}% over {}s ({} samples)",
         report.busy_percent, report.seconds, report.samples
@@ -65,7 +76,7 @@ pub fn print_report(system: &mut dyn System, options: &Options, seconds: u64, to
             row.total_percent,
             row.process_percent,
             cut(&row.function, 40),
-            cut(&short_source(row), 32),
+            cut(&source_text(&row.file, row.line), 32),
             cut(&row.module, 20),
             row.process,
             row.pid
@@ -73,14 +84,65 @@ pub fn print_report(system: &mut dyn System, options: &Options, seconds: u64, to
     }
 
     let Some(hottest) = report.rows.first() else {
-        println!("No samples matched.");
+        println!("No CPU samples matched.");
         return;
     };
     println!();
     println!("Hottest: {} in {}", hottest.function, hottest.process);
-    for (index, path) in call_paths(&window, hottest, system, 3).iter().enumerate() {
+    let paths = call_paths(window, hottest, system, 3);
+    print_paths(&paths, |samples| format!("{samples} samples"));
+}
+
+fn print_heap_report(
+    snapshot: &HeapSnapshot,
+    system: &mut dyn System,
+    options: &Options,
+    top: usize,
+) {
+    let rows = build_heap_report(snapshot, &options.filter, system);
+    let held: u64 = rows.iter().map(|row| row.live_bytes).sum();
+    println!(
+        "Heap memory allocated since pdbtop started and not freed yet: {}",
+        megabytes(held)
+    );
+    if snapshot.dropped > 0 {
+        println!(
+            "({} allocations not tracked: limit reached)",
+            snapshot.dropped
+        );
+    }
+    println!();
+    println!(
+        "{:>10} {:>9} {:>9}  {:<40} {:<32} PROCESS",
+        "HELD", "BLOCKS", "ALLOCS", "FUNCTION", "SOURCE"
+    );
+    for row in rows.iter().take(top) {
+        println!(
+            "{:>10} {:>9} {:>9}  {:<40} {:<32} {} ({})",
+            megabytes(row.live_bytes),
+            row.live_blocks,
+            row.allocations,
+            cut(&row.function, 40),
+            cut(&source_text(&row.file, row.line), 32),
+            row.process,
+            row.pid
+        );
+    }
+
+    let Some(largest) = rows.first() else {
+        println!("No heap allocations seen yet.");
+        return;
+    };
+    println!();
+    println!("Largest: {} in {}", largest.function, largest.process);
+    let paths = heap_call_paths(snapshot, largest, system, 3);
+    print_paths(&paths, |bytes| format!("{} held", megabytes(bytes)));
+}
+
+fn print_paths(paths: &[CallPath], amount: impl Fn(u64) -> String) {
+    for (index, path) in paths.iter().enumerate() {
         println!();
-        println!("  call path {} ({} samples)", index + 1, path.samples);
+        println!("  call path {} ({})", index + 1, amount(path.samples));
         for frame in &path.frames {
             println!(
                 "    {:<50} {}",
@@ -95,20 +157,37 @@ pub fn print_report(system: &mut dyn System, options: &Options, seconds: u64, to
 // Live screen
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    Cpu,
+    Heap,
+}
+
+/// Identifies a row across refreshes: process, module, function.
+type RowKey = (u32, String, String);
+
 struct Screen {
+    view: View,
     window: Window,
     report: Report,
+    heap: Option<HeapSnapshot>,
+    heap_rows: Vec<HeapRow>,
     table: TableState,
-    selected: Option<(u32, String, String)>,
+    selected: Option<RowKey>,
     detail: Option<Detail>,
     paused: bool,
 }
 
+/// The call stacks and source behind one row.
 struct Detail {
-    row: Row,
-    paths: Vec<CallPath>,
-    source: Result<Vec<source::SourceLine>, String>,
+    key: RowKey,
+    view: View,
+    title: String,
+    /// A heading for each call path, and its frames.
+    paths: Vec<(String, Vec<Location>)>,
+    line: u32,
     source_path: Option<String>,
+    source: Result<Vec<source::SourceLine>, String>,
 }
 
 pub fn run_live(system: &mut dyn System, options: &Options) -> io::Result<()> {
@@ -123,7 +202,14 @@ fn live_loop(
     system: &mut dyn System,
     options: &Options,
 ) -> io::Result<()> {
+    let heap = system.heap_snapshot();
     let mut screen = Screen {
+        // With --heap, memory is what the user asked about, so start there.
+        view: if heap.is_some() {
+            View::Heap
+        } else {
+            View::Cpu
+        },
         window: Window::new(options.window_seconds),
         report: Report {
             rows: Vec::new(),
@@ -131,6 +217,8 @@ fn live_loop(
             samples: 0,
             seconds: 0,
         },
+        heap,
+        heap_rows: Vec::new(),
         table: TableState::default(),
         selected: None,
         detail: None,
@@ -170,41 +258,36 @@ fn live_loop(
 
 fn refresh(screen: &mut Screen, system: &mut dyn System, options: &Options) {
     screen.report = build_report(&screen.window, &options.filter, system);
+    if screen.heap.is_some() {
+        let snapshot = system.heap_snapshot().unwrap_or_default();
+        screen.heap_rows = build_heap_report(&snapshot, &options.filter, system);
+        screen.heap = Some(snapshot);
+    }
 
     let index = screen
         .selected
         .as_ref()
-        .and_then(|key| {
-            screen
-                .report
-                .rows
-                .iter()
-                .position(|row| row_key(row) == *key)
-        })
+        .and_then(|key| row_keys(screen).iter().position(|k| k == key))
         .unwrap_or(0);
     select(screen, index);
 
-    // Keep the open detail view in step with the new numbers.
+    // Keep an open detail view in step with the new numbers.
     if let Some(detail) = &screen.detail {
-        let key = row_key(&detail.row);
-        let row = screen
-            .report
-            .rows
-            .iter()
-            .find(|row| row_key(row) == key)
-            .cloned()
-            .unwrap_or_else(|| detail.row.clone());
-        screen.detail = Some(build_detail(&screen.window, row, system, options));
+        let (key, view) = (detail.key.clone(), detail.view);
+        if let Some(fresh) = build_detail(screen, view, &key, system, options) {
+            screen.detail = Some(fresh);
+        }
     }
 }
 
 fn handle_key(code: KeyCode, screen: &mut Screen, system: &mut dyn System, options: &Options) {
+    if code == KeyCode::Char('p') {
+        screen.paused = !screen.paused;
+        return;
+    }
     if screen.detail.is_some() {
         if matches!(code, KeyCode::Esc | KeyCode::Backspace | KeyCode::Left) {
             screen.detail = None;
-        }
-        if code == KeyCode::Char('p') {
-            screen.paused = !screen.paused;
         }
         return;
     }
@@ -216,47 +299,119 @@ fn handle_key(code: KeyCode, screen: &mut Screen, system: &mut dyn System, optio
         KeyCode::PageDown => select(screen, current + 20),
         KeyCode::PageUp => select(screen, current.saturating_sub(20)),
         KeyCode::Home => select(screen, 0),
-        KeyCode::Char('p') => screen.paused = !screen.paused,
+        KeyCode::Char('m') if screen.heap.is_some() => {
+            screen.view = match screen.view {
+                View::Cpu => View::Heap,
+                View::Heap => View::Cpu,
+            };
+            screen.selected = None;
+            select(screen, 0);
+        }
         KeyCode::Enter | KeyCode::Right => {
-            if let Some(row) = screen.report.rows.get(current).cloned() {
-                screen.detail = Some(build_detail(&screen.window, row, system, options));
+            if let Some(key) = row_keys(screen).get(current).cloned() {
+                screen.detail = build_detail(screen, screen.view, &key, system, options);
             }
         }
         _ => {}
     }
 }
 
+fn row_keys(screen: &Screen) -> Vec<RowKey> {
+    match screen.view {
+        View::Cpu => screen
+            .report
+            .rows
+            .iter()
+            .map(|r| (r.pid, r.module.clone(), r.function.clone()))
+            .collect(),
+        View::Heap => screen
+            .heap_rows
+            .iter()
+            .map(|r| (r.pid, r.module.clone(), r.function.clone()))
+            .collect(),
+    }
+}
+
 fn select(screen: &mut Screen, index: usize) {
-    let rows = &screen.report.rows;
-    if rows.is_empty() {
+    let keys = row_keys(screen);
+    if keys.is_empty() {
         screen.table.select(None);
         return;
     }
-    let index = index.min(rows.len() - 1);
+    let index = index.min(keys.len() - 1);
     screen.table.select(Some(index));
-    screen.selected = Some(row_key(&rows[index]));
+    screen.selected = Some(keys[index].clone());
 }
 
-fn row_key(row: &Row) -> (u32, String, String) {
-    (row.pid, row.module.clone(), row.function.clone())
-}
+fn build_detail(
+    screen: &Screen,
+    view: View,
+    key: &RowKey,
+    system: &mut dyn System,
+    options: &Options,
+) -> Option<Detail> {
+    let matches = |pid: u32, module: &str, function: &str| {
+        (pid, module.to_string(), function.to_string()) == *key
+    };
 
-fn build_detail(window: &Window, row: Row, system: &mut dyn System, options: &Options) -> Detail {
-    let paths = call_paths(window, &row, system, CALL_PATHS_SHOWN);
-    let source_path = row
-        .file
-        .as_deref()
-        .map(|file| options.source_map.apply(file));
+    let (title, paths, file, line) = match view {
+        View::Cpu => {
+            let row = screen
+                .report
+                .rows
+                .iter()
+                .find(|r| matches(r.pid, &r.module, &r.function))?;
+            let title = format!(
+                " {} | {} | {} ({}) | {:.2}% of all CPU ",
+                row.function, row.module, row.process, row.pid, row.total_percent
+            );
+            let total = row.samples.max(1) as f64;
+            let paths = call_paths(&screen.window, row, system, CALL_PATHS_SHOWN)
+                .into_iter()
+                .map(|path| {
+                    let share = path.samples as f64 * 100.0 / total;
+                    (format!("{share:.0}% of this function"), path.frames)
+                })
+                .collect();
+            (title, paths, row.file.clone(), row.line)
+        }
+        View::Heap => {
+            let row = screen
+                .heap_rows
+                .iter()
+                .find(|r| matches(r.pid, &r.module, &r.function))?;
+            let snapshot = screen.heap.as_ref()?;
+            let title = format!(
+                " {} | {} | {} ({}) | {} held in {} blocks ",
+                row.function,
+                row.module,
+                row.process,
+                row.pid,
+                megabytes(row.live_bytes),
+                row.live_blocks
+            );
+            let paths = heap_call_paths(snapshot, row, system, CALL_PATHS_SHOWN)
+                .into_iter()
+                .map(|path| (format!("{} held", megabytes(path.samples)), path.frames))
+                .collect();
+            (title, paths, row.file.clone(), row.line)
+        }
+    };
+
+    let source_path = file.as_deref().map(|file| options.source_map.apply(file));
     let source = match &source_path {
-        Some(path) => source::read_around(path, row.line, SOURCE_CONTEXT),
+        Some(path) => source::read_around(path, line, SOURCE_CONTEXT),
         None => Err("no line information (is the PDB next to the binary?)".to_string()),
     };
-    Detail {
-        row,
+    Some(Detail {
+        key: key.clone(),
+        view,
+        title,
         paths,
-        source,
+        line,
         source_path,
-    }
+        source,
+    })
 }
 
 fn draw(frame: &mut Frame, screen: &mut Screen, system: &mut dyn System, options: &Options) {
@@ -268,16 +423,20 @@ fn draw(frame: &mut Frame, screen: &mut Screen, system: &mut dyn System, options
     .areas(frame.area());
 
     draw_header(frame, header, screen, system, options);
-    match &screen.detail {
-        Some(detail) => draw_detail(frame, body, detail),
-        None => draw_table(frame, body, screen),
+    match (&screen.detail, screen.view) {
+        (Some(detail), _) => draw_detail(frame, body, detail),
+        (None, View::Cpu) => draw_cpu_table(frame, body, screen),
+        (None, View::Heap) => draw_heap_table(frame, body, screen),
     }
 
-    let keys = if screen.detail.is_some() {
-        " Esc back   p pause   q quit"
+    let mut keys = if screen.detail.is_some() {
+        " Esc back   p pause   q quit".to_string()
     } else {
-        " ↑↓ select   Enter call stacks and source   p pause   q quit"
+        " ↑↓ select   Enter call stacks and source   p pause   q quit".to_string()
     };
+    if screen.heap.is_some() && screen.detail.is_none() {
+        keys.push_str("   m CPU / memory");
+    }
     frame.render_widget(Paragraph::new(keys).dark_gray(), footer);
 }
 
@@ -296,6 +455,18 @@ fn draw_header(
             report.busy_percent, report.seconds, report.samples
         )),
     ];
+    if screen.view == View::Heap {
+        let held: u64 = screen.heap_rows.iter().map(|row| row.live_bytes).sum();
+        first.push(Span::raw(format!(
+            "   heap held since start {}",
+            megabytes(held)
+        )));
+        if let Some(snapshot) = &screen.heap
+            && snapshot.dropped > 0
+        {
+            first.push(format!("   {} not tracked (limit)", snapshot.dropped).yellow());
+        }
+    }
     if screen.paused {
         first.push("   PAUSED".yellow().bold());
     }
@@ -304,6 +475,7 @@ fn draw_header(
     let mut second = Vec::new();
     if options.filter.pid.is_some() || options.filter.name.is_some() {
         let mut pids: Vec<u32> = report.rows.iter().map(|row| row.pid).collect();
+        pids.extend(screen.heap_rows.iter().map(|row| row.pid));
         pids.sort_unstable();
         pids.dedup();
         for pid in pids.into_iter().take(3) {
@@ -324,7 +496,7 @@ fn draw_header(
             second.push(Span::raw(text + "    "));
         }
         if second.is_empty() {
-            second.push(Span::raw("waiting for the process to use CPU...").dark_gray());
+            second.push(Span::raw("waiting for the process...").dark_gray());
         }
     }
 
@@ -332,11 +504,9 @@ fn draw_header(
     frame.render_widget(Paragraph::new(text), area);
 }
 
-fn draw_table(frame: &mut Frame, area: Rect, screen: &mut Screen) {
-    let header = TableRow::new(["TOTAL%", "PROC%", "FUNCTION", "SOURCE", "MODULE", "PROCESS"])
-        .style(Style::new().bold().reversed());
-
-    let rows = screen.report.rows.iter().map(|row| {
+fn draw_cpu_table(frame: &mut Frame, area: Rect, screen: &mut Screen) {
+    let header = TableRow::new(["TOTAL%", "PROC%", "FUNCTION", "SOURCE", "MODULE", "PROCESS"]);
+    let rows = screen.report.rows.iter().map(|row: &Row| {
         let style = if row.function == KERNEL_FUNCTION {
             Style::new().dark_gray()
         } else {
@@ -346,13 +516,12 @@ fn draw_table(frame: &mut Frame, area: Rect, screen: &mut Screen) {
             format!("{:6.2}", row.total_percent),
             format!("{:6.2}", row.process_percent),
             row.function.clone(),
-            short_source(row),
+            source_text(&row.file, row.line),
             row.module.clone(),
             format!("{} ({})", row.process, row.pid),
         ])
         .style(style)
     });
-
     let widths = [
         Constraint::Length(7),
         Constraint::Length(7),
@@ -361,36 +530,57 @@ fn draw_table(frame: &mut Frame, area: Rect, screen: &mut Screen) {
         Constraint::Fill(1),
         Constraint::Fill(1),
     ];
+    draw_table(frame, area, &mut screen.table, header, rows, widths);
+}
+
+fn draw_heap_table(frame: &mut Frame, area: Rect, screen: &mut Screen) {
+    let header = TableRow::new(["HELD", "BLOCKS", "ALLOCS", "FUNCTION", "SOURCE", "PROCESS"]);
+    let rows = screen.heap_rows.iter().map(|row| {
+        TableRow::new(vec![
+            megabytes(row.live_bytes),
+            row.live_blocks.to_string(),
+            row.allocations.to_string(),
+            row.function.clone(),
+            source_text(&row.file, row.line),
+            format!("{} ({})", row.process, row.pid),
+        ])
+    });
+    let widths = [
+        Constraint::Length(11),
+        Constraint::Length(9),
+        Constraint::Length(9),
+        Constraint::Fill(3),
+        Constraint::Fill(2),
+        Constraint::Fill(1),
+    ];
+    draw_table(frame, area, &mut screen.table, header, rows, widths);
+}
+
+fn draw_table<'a>(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut TableState,
+    header: TableRow<'a>,
+    rows: impl IntoIterator<Item = TableRow<'a>>,
+    widths: [Constraint; 6],
+) {
     let table = Table::new(rows, widths)
-        .header(header)
+        .header(header.style(Style::new().bold().reversed()))
         .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED));
-    frame.render_stateful_widget(table, area, &mut screen.table);
+    frame.render_stateful_widget(table, area, state);
 }
 
 fn draw_detail(frame: &mut Frame, area: Rect, detail: &Detail) {
     let [stacks_area, source_area] =
         Layout::vertical([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(area);
 
-    let row = &detail.row;
-    let title = format!(
-        " {} | {} | {} ({}) | {:.2}% of all CPU ",
-        row.function, row.module, row.process, row.pid, row.total_percent
-    );
-
     let mut lines = Vec::new();
     if detail.paths.is_empty() {
-        lines.push(Line::from("No call stacks in the current window."));
+        lines.push(Line::from("No call stacks yet."));
     }
-    for (index, path) in detail.paths.iter().enumerate() {
-        lines.push(Line::from(
-            format!(
-                "#{}  {:.0}% of this function",
-                index + 1,
-                path.samples as f64 * 100.0 / row.samples.max(1) as f64
-            )
-            .bold(),
-        ));
-        for frame in &path.frames {
+    for (index, (heading, frames)) in detail.paths.iter().enumerate() {
+        lines.push(Line::from(format!("#{}  {heading}", index + 1).bold()));
+        for frame in frames {
             lines.push(Line::from(vec![
                 Span::raw(format!("    {}", frame.function)),
                 Span::raw(format!("  {}", frame_source(frame))).dark_gray(),
@@ -398,12 +588,12 @@ fn draw_detail(frame: &mut Frame, area: Rect, detail: &Detail) {
         }
     }
     frame.render_widget(
-        Paragraph::new(lines).block(Block::bordered().title(title)),
+        Paragraph::new(lines).block(Block::bordered().title(detail.title.clone())),
         stacks_area,
     );
 
     let source_title = match &detail.source_path {
-        Some(path) => format!(" {}:{} ", path, row.line),
+        Some(path) => format!(" {}:{} ", path, detail.line),
         None => " source ".to_string(),
     };
     let source_lines: Vec<Line> = match &detail.source {
@@ -411,7 +601,7 @@ fn draw_detail(frame: &mut Frame, area: Rect, detail: &Detail) {
             .iter()
             .map(|line| {
                 let text = format!("{:>6}  {}", line.number, line.text);
-                if line.number == row.line {
+                if line.number == detail.line {
                     Line::from(text).reversed()
                 } else {
                     Line::from(text)
@@ -434,9 +624,9 @@ fn file_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
-fn short_source(row: &Row) -> String {
-    match &row.file {
-        Some(file) => format!("{}:{}", file_name(file), row.line),
+fn source_text(file: &Option<String>, line: u32) -> String {
+    match file {
+        Some(file) => format!("{}:{}", file_name(file), line),
         None => String::new(),
     }
 }
