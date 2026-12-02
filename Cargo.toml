@@ -1,6 +1,6 @@
 [package]
 name = "pdbtop"
-version = "0.1.0"
+version = "0.2.1"
 edition = "2024"
 description = "Live view of the hottest functions on Windows, with source lines from your PDBs"
 license = "MIT"
@@ -41,3 +41,6 @@ windows-sys = { version = "0.59", features = [
 lto = true
 codegen-units = 1
 strip = true
+
+[build-dependencies]
+winresource = { version = "0.1.34", default-features = false }

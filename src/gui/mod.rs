@@ -28,7 +28,8 @@ pub fn run(start: Start, settings: Settings) -> Result<(), String> {
         viewport: egui::ViewportBuilder::default()
             .with_title("pdbtop")
             .with_inner_size([1360.0, 860.0])
-            .with_min_inner_size([900.0, 560.0]),
+            .with_min_inner_size([900.0, 560.0])
+            .with_icon(icon()),
         ..Default::default()
     };
     eframe::run_native(
@@ -41,6 +42,12 @@ pub fn run(start: Start, settings: Settings) -> Result<(), String> {
         }),
     )
     .map_err(|e| format!("could not open the window: {e}"))
+}
+
+/// The window and taskbar icon. The exe also carries it as a resource
+/// (see build.rs) for Explorer.
+fn icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon.png")).unwrap_or_default()
 }
 
 struct App {

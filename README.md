@@ -40,6 +40,12 @@ pdbtop --tui --name myapp --heap    also show which call stacks hold heap memory
 pdbtop --name myapp --seconds 10    sample for 10 seconds, print a text report
 ```
 
+pdbtop.exe is a window program, so a double click opens no console. The
+terminal view opens in a console window of its own. A text report prints
+to the terminal you started it from, but an interactive prompt does not
+wait for it: pipe it (`| more`, or `| Out-Host` in PowerShell) or redirect
+it to a file.
+
 The table adds up everything since pdbtop started, so rows settle down
 instead of jumping around. Above the table, `1 min` and `5 s` show only the
 recent past, and `Reset` starts counting again from now, for example right
