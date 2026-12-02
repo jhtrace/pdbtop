@@ -609,9 +609,15 @@ mod tests {
         assert!(replay.start_heap(&[4242]).is_ok());
         assert!(!replay.heap_snapshot().unwrap().stacks.is_empty());
         assert!(!replay.threads(4242).is_empty());
-        let (pid, frames) = ticks[0].stacks.keys().next().unwrap().clone();
+        // A user-mode address: kernel ones are not stored in the file.
+        let (pid, address) = ticks[0]
+            .stacks
+            .keys()
+            .flat_map(|(pid, frames)| frames.iter().map(move |a| (*pid, *a)))
+            .find(|(_, address)| !is_kernel(*address))
+            .unwrap();
         let mut demo = DemoSystem::new(false);
-        assert_eq!(replay.locate(pid, frames[0]), demo.locate(pid, frames[0]));
+        assert_eq!(replay.locate(pid, address), demo.locate(pid, address));
     }
 
     #[test]
