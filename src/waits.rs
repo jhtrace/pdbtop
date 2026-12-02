@@ -738,9 +738,11 @@ pub fn wait_paths(
         let mut frames: Vec<Location> =
             addresses.iter().map(|a| resolver.locate(pid, *a)).collect();
         let inside: Vec<Location> = frames.drain(..own_index(&frames).unwrap_or(0)).collect();
-        let key = frames
-            .iter()
-            .map(|f| (f.function.clone(), f.line))
+        // The Windows function called is part of the key: reading a file
+        // and taking a lock from the same line are different waits.
+        let called = (inside.last().map_or("", |l| &l.function).to_string(), 0);
+        let key = std::iter::once(called)
+            .chain(frames.iter().map(|f| (f.function.clone(), f.line)))
             .collect();
         merged
             .entry((pid, key))
