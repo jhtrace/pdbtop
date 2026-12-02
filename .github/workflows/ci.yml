@@ -76,7 +76,12 @@ jobs:
           .\target\release\pdbtop.exe --name busy --waits --seconds 5 --top 8 | Tee-Object -FilePath waits.txt
           Stop-Process -Id $busy.Id -ErrorAction SilentlyContinue
 
-          $lines = Get-Content waits.txt
+          # Only the waits table, not the CPU table above it, which can
+          # list wait_for_lock too.
+          $all = Get-Content waits.txt
+          $header = $all | Where-Object { $_ -match "^\s+WAITED\s" } | Select-Object -First 1
+          if (-not $header) { throw "no waits table in the report" }
+          $lines = $all[[array]::IndexOf($all, $header)..($all.Count - 1)]
           $row = $lines | Where-Object { $_ -match "wait_for_lock" -and $_ -match "busy.cpp:" } | Select-Object -First 1
           if (-not $row) { throw "no wait in wait_for_lock in the report" }
           if ($row -notmatch "\slock\s") { throw "expected the wait to be named a lock, got: $row" }

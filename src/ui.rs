@@ -24,6 +24,16 @@ pub struct Memory {
     pub working_set: u64,
 }
 
+/// A thread a process has now.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ThreadInfo {
+    pub tid: u32,
+    /// Set by the program with SetThreadDescription; often empty.
+    pub name: String,
+    /// The function the thread was started with. 0 when unknown.
+    pub start_address: u64,
+}
+
 /// What the screen needs from the operating system.
 pub trait System: Resolver {
     fn take_tick(&mut self) -> Tick;
@@ -44,6 +54,10 @@ pub trait System: Resolver {
         Err("Recording waits is not available on this system yet.".to_string())
     }
     fn stop_waits(&mut self) {}
+    /// The threads the process has now.
+    fn threads(&mut self, _pid: u32) -> Vec<ThreadInfo> {
+        Vec::new()
+    }
     /// Waits that ended since the last call, or None when not recording.
     fn take_waits(&mut self) -> Option<WaitTick> {
         None
