@@ -46,6 +46,14 @@ pub trait System: Resolver {
     /// any earlier recording.
     fn start_heap(&mut self, pids: &[u32]) -> Result<(), String>;
     fn stop_heap(&mut self);
+    /// Whether the process is a 32-bit program on a 64-bit system.
+    fn is_32_bit(&mut self, _pid: u32) -> bool {
+        false
+    }
+    /// Whether the system keeps tracing tools out of the process.
+    fn is_protected(&mut self, _pid: u32) -> bool {
+        false
+    }
     /// Replaces the extra folders searched for PDB files.
     fn set_symbol_folders(&mut self, folders: &[String]);
     /// Starts recording where threads of these processes wait, replacing
@@ -281,7 +289,10 @@ fn print_heap_report(
     }
 
     let Some(largest) = rows.first() else {
-        println!("No heap allocations seen yet.");
+        println!(
+            "No heap allocations held ({} heap events, {} with a call stack).",
+            snapshot.events, snapshot.stacks_matched
+        );
         return;
     };
     println!();

@@ -68,6 +68,23 @@ jobs:
           if ($first -notmatch "keep_buffers") { throw "expected keep_buffers to hold the most memory, got: $first" }
           if ($first -notmatch "busy.cpp:") { throw "expected a source line in busy.cpp, got: $first" }
 
+      - name: Heap memory of a 32-bit program
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars32.bat"
+          cmd /c "`"$vcvars`" >nul && cd tests\busy && cl /nologo /O2 /Zi /EHsc busy.cpp /Fe:busy32.exe /Fd:busy32-obj.pdb /link /DEBUG /PDB:busy32.pdb"
+          $busy = Start-Process -FilePath tests\busy\busy32.exe -ArgumentList 30, memory -PassThru
+          Start-Sleep -Seconds 2
+          .\target\release\pdbtop.exe --name busy32 --heap --seconds 6 --top 5 | Tee-Object -FilePath heap32.txt
+          Stop-Process -Id $busy.Id -ErrorAction SilentlyContinue
+
+          $lines = Get-Content heap32.txt
+          $start = [array]::IndexOf($lines, ($lines | Where-Object { $_ -match "^\s+HELD" } | Select-Object -First 1))
+          if ($start -lt 0) { throw "no heap table for the 32-bit program" }
+          $first = $lines[$start + 1]
+          if ($first -notmatch "keep_buffers") { throw "expected keep_buffers in the 32-bit program, got: $first" }
+
       - name: Find the lock wait and the code holding the lock with pdbtop --waits
         shell: pwsh
         run: |

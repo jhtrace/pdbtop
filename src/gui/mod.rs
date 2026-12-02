@@ -282,7 +282,10 @@ impl App {
                     }
                     let selected = model.selected == Some(process.pid);
                     let label = format!("{}  ", process.name);
-                    let detail = process.pid.to_string();
+                    let mut detail = process.pid.to_string();
+                    if process.is_32_bit {
+                        detail.push_str("  32-bit");
+                    }
                     let cpu = (process.cpu_percent >= 0.05).then_some(process.cpu_percent);
                     if side_row(ui, selected, &label, &detail, cpu).clicked() {
                         self.send(Command::SelectProcess(Some(process.pid)));
@@ -564,11 +567,12 @@ impl App {
             self.heap_start_card(ui, model);
             return;
         };
-        let name = model
-            .processes
-            .iter()
-            .find(|p| p.pid == heap_pid)
-            .map_or("process", |p| p.name.as_str());
+        let process = model.processes.iter().find(|p| p.pid == heap_pid);
+        let name = process.map_or("process", |p| p.name.as_str());
+        let bits = match process {
+            Some(p) if p.is_32_bit => ", 32-bit",
+            _ => "",
+        };
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(megabytes(model.heap_held))
@@ -578,7 +582,7 @@ impl App {
             );
             ui.label(
                 RichText::new(format!(
-                    "held by {name} ({heap_pid}), allocated since recording started"
+                    "held by {name} ({heap_pid}{bits}), allocated since recording started"
                 ))
                 .color(TEXT_DIM),
             );
@@ -635,10 +639,8 @@ impl App {
             })
             .collect();
         if rows.is_empty() {
-            empty_note(
-                ui,
-                "No allocations held yet. Use the program, then look again.",
-            );
+            let note = model.heap_note.as_deref();
+            empty_note(ui, note.unwrap_or("Waiting for the first allocations..."));
             return;
         }
         if let Some(key) = table(ui, "heap", &columns, &rows, model.row.as_ref()) {
