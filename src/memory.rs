@@ -24,6 +24,10 @@ const MAX_STACKS: usize = 500_000;
 /// Modules whose frames are allocator internals, not the code to blame.
 const ALLOCATOR_MODULES: &[&str] = &[
     "ntdll.dll",
+    // The layer that runs 32-bit programs on 64-bit Windows.
+    "wow64.dll",
+    "wow64cpu.dll",
+    "wow64win.dll",
     "kernelbase.dll",
     "kernel32.dll",
     "ucrtbase.dll",

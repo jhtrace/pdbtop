@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, TRUE};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     IMAGEHLP_LINEW64, IMAGEHLP_MODULEW64, SYMBOL_INFOW, SYMOPT_DEFERRED_LOADS,
-    SYMOPT_FAIL_CRITICAL_ERRORS, SYMOPT_LOAD_LINES, SYMOPT_NO_PROMPTS, SYMOPT_UNDNAME, SymCleanup,
-    SymFromAddrW, SymGetLineFromAddrW64, SymGetModuleInfoW64, SymInitializeW, SymRefreshModuleList,
-    SymSetOptions,
+    SYMOPT_FAIL_CRITICAL_ERRORS, SYMOPT_INCLUDE_32BIT_MODULES, SYMOPT_LOAD_LINES,
+    SYMOPT_NO_PROMPTS, SYMOPT_UNDNAME, SymCleanup, SymFromAddrW, SymGetLineFromAddrW64,
+    SymGetModuleInfoW64, SymInitializeW, SymRefreshModuleList, SymSetOptions,
 };
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
@@ -58,7 +58,10 @@ impl Symbols {
                     | SYMOPT_DEFERRED_LOADS
                     | SYMOPT_LOAD_LINES
                     | SYMOPT_FAIL_CRITICAL_ERRORS
-                    | SYMOPT_NO_PROMPTS,
+                    | SYMOPT_NO_PROMPTS
+                    // The 32-bit DLLs of a 32-bit program, next to the
+                    // 64-bit ones Windows runs it with.
+                    | SYMOPT_INCLUDE_32BIT_MODULES,
             );
         }
         let search_path = if extra_paths.is_empty() {
