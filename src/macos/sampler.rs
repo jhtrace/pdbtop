@@ -111,6 +111,7 @@ impl Sampler {
             samples,
             idle_samples: idle,
             stacks,
+            ..Tick::default()
         }
     }
 }
