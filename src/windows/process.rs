@@ -228,17 +228,34 @@ fn quote_argument(argument: &str) -> String {
     quoted
 }
 
-/// Closes the console window that Windows opens when pdbtop is started by
-/// double click. A console shared with a terminal is left alone.
-pub fn hide_own_console() {
-    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+/// pdbtop.exe is built as a window program, so a double click opens no
+/// console. Started from a terminal, it writes to that terminal instead.
+/// Output that is already redirected to a file or pipe is left alone.
+pub fn use_parent_console() {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+    };
 
-    let mut processes = [0u32; 2];
-    // SAFETY: the buffer holds as many ids as we say.
+    // SAFETY: plain calls with constant arguments.
     unsafe {
-        if GetConsoleProcessList(processes.as_mut_ptr(), processes.len() as u32) == 1 {
-            FreeConsole();
+        let output = GetStdHandle(STD_OUTPUT_HANDLE);
+        if output.is_null() || output == INVALID_HANDLE_VALUE {
+            AttachConsole(ATTACH_PARENT_PROCESS);
         }
+    }
+}
+
+/// The terminal view runs in a console window of its own. The shell does
+/// not wait for a window program, so sharing its console would mean both
+/// reading the same keys.
+pub fn open_own_console() {
+    use windows_sys::Win32::System::Console::{AllocConsole, FreeConsole};
+
+    // SAFETY: plain calls without arguments.
+    unsafe {
+        FreeConsole();
+        AllocConsole();
     }
 }
 

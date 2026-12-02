@@ -13,7 +13,7 @@ use crate::memory::HeapSnapshot;
 use crate::profile::{Filter, Location, Resolver, StackFrame, Tick};
 use crate::ui::{Memory, System};
 
-pub use process::{hide_own_console, is_elevated, restart_elevated};
+pub use process::{is_elevated, open_own_console, restart_elevated, use_parent_console};
 
 pub struct WindowsSystem {
     cpu: cpu::CpuSession,

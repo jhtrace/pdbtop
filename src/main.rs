@@ -1,3 +1,6 @@
+// No console window on double click; see windows::use_parent_console.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod demo;
 // The event decoders are only called from the Windows ETW code.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -80,6 +83,8 @@ struct Args {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    windows::use_parent_console();
     let args = Args::parse();
     match run(args) {
         Ok(()) => ExitCode::SUCCESS,
@@ -135,8 +140,6 @@ fn run_window(args: &Args) -> Result<(), String> {
         }
         start_profiler(symbol_folders)
     });
-    #[cfg(windows)]
-    windows::hide_own_console();
     gui::run(start, settings)
 }
 
@@ -167,7 +170,11 @@ fn folder_args(option: &str, values: &[String]) -> Result<Vec<std::path::PathBuf
 fn show(system: &mut dyn System, options: &Options, args: &Args) -> Result<(), String> {
     match args.seconds {
         Some(seconds) => ui::print_report(system, options, seconds, args.top),
-        None => ui::run_live(system, options).map_err(|e| e.to_string())?,
+        None => {
+            #[cfg(windows)]
+            windows::open_own_console();
+            ui::run_live(system, options).map_err(|e| e.to_string())?
+        }
     }
     Ok(())
 }
