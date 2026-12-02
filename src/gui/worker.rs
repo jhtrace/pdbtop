@@ -84,6 +84,7 @@ pub struct ProcessRow {
     pub pid: u32,
     pub name: String,
     pub cpu_percent: f64,
+    pub is_32_bit: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -183,6 +184,8 @@ pub struct Model {
     pub heap_held: u64,
     pub heap_dropped: u64,
     pub heap_error: Option<String>,
+    /// Why the heap table is empty, once it has been for a while.
+    pub heap_note: Option<String>,
 
     pub wait_rows: Vec<WaitRow>,
     /// The process whose waits are being recorded.
@@ -237,6 +240,8 @@ pub fn spawn(
             },
             settings,
             frame_for: None,
+            heap_started: Instant::now(),
+            heap_protected: false,
             names: HashMap::new(),
             thread_names: HashMap::new(),
             alive: Default::default(),
@@ -296,6 +301,51 @@ fn thread_activity(
     }
 }
 
+struct HeapProgress {
+    seconds: u64,
+    events: u64,
+    stacks_matched: u64,
+    protected: bool,
+}
+
+/// Says why the heap table is still empty, so it never just sits there.
+fn heap_note(progress: &HeapProgress) -> String {
+    let HeapProgress {
+        seconds,
+        events,
+        stacks_matched,
+        protected,
+    } = *progress;
+    if events == 0 && seconds < 5 {
+        return "Waiting for the first allocations...".to_string();
+    }
+    if events == 0 {
+        let mut note = format!(
+            "No heap events have arrived in {seconds} s. Either the program has not \
+             allocated since recording started (use it, then look again), or it \
+             allocates outside the Windows heap, with its own allocator or \
+             VirtualAlloc, which this recording cannot see."
+        );
+        if protected {
+            note.push_str(
+                " It is also a protected process, and Windows keeps most tracing \
+                 out of protected processes.",
+            );
+        }
+        return note;
+    }
+    if stacks_matched == 0 {
+        return format!(
+            "{events} heap events arrived, but none came with a call stack, so they \
+             cannot be put on a function."
+        );
+    }
+    format!(
+        "{events} heap events arrived, but nothing allocated since recording \
+         started is still held."
+    )
+}
+
 /// Seconds between a wait ending and the tracker handing it out.
 const WAITS_DELAY: usize = 2;
 
@@ -318,6 +368,8 @@ struct Worker {
     names: HashMap<u32, String>,
     /// Which row and address `state.stack_frame` belongs to.
     frame_for: Option<(RowKey, u64)>,
+    heap_started: Instant,
+    heap_protected: bool,
     settings: Settings,
 }
 
@@ -435,10 +487,15 @@ impl Worker {
             Command::TrackHeap(on) => {
                 state.heap_error = None;
                 state.heap_pid = None;
+                state.heap_note = None;
                 system.stop_heap();
                 if on && let Some(pid) = state.selected {
                     match system.start_heap(&[pid]) {
-                        Ok(()) => state.heap_pid = Some(pid),
+                        Ok(()) => {
+                            state.heap_pid = Some(pid);
+                            self.heap_started = Instant::now();
+                            self.heap_protected = system.is_protected(pid);
+                        }
                         Err(error) => state.heap_error = Some(error),
                     }
                 }
@@ -570,6 +627,14 @@ impl Worker {
                 self.state.heap_rows = build_heap_report(snapshot, &Filter::default(), system);
                 self.state.heap_held = self.state.heap_rows.iter().map(|r| r.live_bytes).sum();
                 self.state.heap_dropped = snapshot.dropped;
+                self.state.heap_note = self.state.heap_rows.is_empty().then(|| {
+                    heap_note(&HeapProgress {
+                        seconds: self.heap_started.elapsed().as_secs(),
+                        events: snapshot.events,
+                        stacks_matched: snapshot.stacks_matched,
+                        protected: self.heap_protected,
+                    })
+                });
             }
             None => {
                 self.state.heap_rows.clear();
@@ -881,6 +946,7 @@ fn process_rows(window: &Window, system: &mut dyn System) -> Vec<ProcessRow> {
             pid,
             name,
             cpu_percent: percent(busy.get(&pid).copied().unwrap_or(0), samples),
+            is_32_bit: system.is_32_bit(pid),
         })
         .collect();
     rows.sort_by(|a, b| {
@@ -916,4 +982,25 @@ fn percent(part: u64, whole: u64) -> f64 {
 
 pub fn megabytes(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heap_note_says_why_the_table_is_empty() {
+        let progress = |seconds, events, stacks_matched, protected| HeapProgress {
+            seconds,
+            events,
+            stacks_matched,
+            protected,
+        };
+        assert!(heap_note(&progress(1, 0, 0, false)).starts_with("Waiting"));
+        assert!(heap_note(&progress(10, 0, 0, false)).contains("own allocator"));
+        assert!(!heap_note(&progress(10, 0, 0, false)).contains("protected"));
+        assert!(heap_note(&progress(10, 0, 0, true)).contains("protected process"));
+        assert!(heap_note(&progress(10, 50, 0, false)).contains("call stack"));
+        assert!(heap_note(&progress(10, 50, 9, false)).contains("still held"));
+    }
 }
