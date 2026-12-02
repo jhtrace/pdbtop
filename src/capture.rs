@@ -291,6 +291,12 @@ impl System for Taped {
     fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
     }
+    fn restart_tape(&mut self) {
+        self.recording.seconds.clear();
+        self.recording.stacks.clear();
+        self.ids.clear();
+        self.waits = WaitTick::default();
+    }
     fn memory(&mut self, pid: u32) -> Option<Memory> {
         self.inner.memory(pid)
     }
@@ -626,6 +632,10 @@ mod tests {
         taped.take_tick();
         taped.set_paused(true);
         taped.take_tick();
+        taped.take_tick();
+        assert_eq!(taped.recording.seconds.len(), 1);
+        taped.restart_tape();
+        taped.set_paused(false);
         taped.take_tick();
         assert_eq!(taped.recording.seconds.len(), 1);
     }

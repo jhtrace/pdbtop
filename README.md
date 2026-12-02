@@ -236,6 +236,10 @@ Without the window, record for a fixed time and save:
 pdbtop --name myapp --heap --waits --seconds 60 --save run.pdbtop
 ```
 
+A file holds at most ten minutes, so `--save` takes `--seconds 600` or
+less. `Reset` and `Record` in the window also start what Save writes
+again from that moment.
+
 ## Symbols
 
 pdbtop uses DbgHelp, so it looks for PDBs where Visual Studio does: the
