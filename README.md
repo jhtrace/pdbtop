@@ -63,8 +63,12 @@ samples, so it disturbs the program as little as it can. After Stop, the
 numbers stay frozen on what was measured, with every view and the charts
 to pick stretches from. `Resume` goes back to the live view.
 
-PDB and source folders can be added in the window, or given with
-`--symbols` and `--source` (see [Symbols](#symbols)).
+PDB and source folders can be added on the folders page (the folder icon
+at the bottom of the left bar), or given with `--symbols` and `--source`
+(see [Symbols](#symbols)). A folder works as soon as it is added, also
+for a paused or finished recording, and the page shows how many functions
+got names and how many source files were found. Folders added in the
+window are remembered in `%APPDATA%\pdbtop\folders.txt`.
 
 The columns:
 

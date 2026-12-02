@@ -19,6 +19,7 @@ use crate::profile::{
     CallPath, Filter, HISTORY_SECONDS, Location, Period, Row, StackFrame, Window, build_report,
     call_paths,
 };
+use crate::saved;
 use crate::source::{self, SourceLine, SourceMap};
 use crate::ui::System;
 use crate::waits::{
@@ -147,6 +148,22 @@ pub struct SourceView {
     pub lines: Result<Vec<SourceLine>, String>,
 }
 
+/// How well the functions in the CPU table are resolved, so it is plain
+/// whether the PDB and source folders did their job.
+#[derive(Clone, Default)]
+pub struct SymbolStatus {
+    pub functions: usize,
+    /// Functions with a name instead of a raw address.
+    pub named: usize,
+    /// Modules with functions that have no name, and how many.
+    pub unnamed_modules: Vec<(String, usize)>,
+    /// Functions whose debug info names a source file.
+    pub with_source: usize,
+    pub source_found: usize,
+    /// Source files that were not found, as looked for.
+    pub missing_sources: Vec<String>,
+}
+
 #[derive(Clone, Default)]
 pub struct Model {
     pub started: bool,
@@ -213,6 +230,13 @@ pub struct Model {
 
     pub symbol_folders: Vec<PathBuf>,
     pub source_folders: Vec<PathBuf>,
+    /// Matching files in each folder above; None when it is not a folder.
+    /// Two maps, since one folder can be in both lists.
+    pub symbol_files: HashMap<PathBuf, Option<usize>>,
+    pub source_files: HashMap<PathBuf, Option<usize>>,
+    pub symbol_status: SymbolStatus,
+    /// Why the folder lists could not be saved for the next run.
+    pub save_error: Option<String>,
 }
 
 pub fn spawn(
@@ -231,6 +255,7 @@ pub fn spawn(
             stale_waits: 0,
             source_map: SourceMap::new(&settings.source_maps, settings.source_folders.clone())
                 .unwrap_or_default(),
+            found_sources: HashMap::new(),
             state: Model {
                 period: settings.period,
                 symbol_folders: settings.symbol_folders.clone(),
@@ -246,6 +271,7 @@ pub fn spawn(
             thread_names: HashMap::new(),
             alive: Default::default(),
         };
+        worker.count_folder_files();
         worker.run(start, commands);
     })
 }
@@ -358,6 +384,8 @@ struct Worker {
     /// paused seconds, which have no place in the history.
     stale_waits: usize,
     source_map: SourceMap,
+    /// Whether each source path from the debug info has a local copy.
+    found_sources: HashMap<String, Option<String>>,
     /// The model being built; copied out on publish.
     state: Model,
     /// Name and start function of each thread seen, by thread id.
@@ -478,11 +506,16 @@ impl Worker {
                 state.symbol_folders = folders;
                 // New PDBs can add variables to the frame already shown.
                 self.frame_for = None;
+                self.count_folder_files();
+                self.save_folders();
             }
             Command::SetSourceFolders(folders) => {
                 self.source_map =
                     SourceMap::new(&self.settings.source_maps, folders.clone()).unwrap_or_default();
                 state.source_folders = folders;
+                self.found_sources.clear();
+                self.count_folder_files();
+                self.save_folders();
             }
             Command::TrackHeap(on) => {
                 state.heap_error = None;
@@ -611,6 +644,7 @@ impl Worker {
         self.state.seconds = report.seconds;
         self.state.history_end = self.window.next_second();
         self.state.cpu_rows = report.rows;
+        self.update_symbol_status();
         self.state.sampling_note = system.sampling_note();
         self.forget_reused_pids(system);
         self.state.processes = process_rows(&self.window, system);
@@ -955,6 +989,70 @@ fn process_rows(window: &Window, system: &mut dyn System) -> Vec<ProcessRow> {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     rows
+}
+
+impl Worker {
+    fn count_folder_files(&mut self) {
+        let state = &mut self.state;
+        let count = |list: &[PathBuf], wanted| {
+            list.iter()
+                .map(|folder| (folder.clone(), folders::count_files(folder, wanted)))
+                .collect()
+        };
+        state.symbol_files = count(&state.symbol_folders, folders::is_symbol_file);
+        state.source_files = count(&state.source_folders, folders::is_source_file);
+    }
+
+    /// Remembers the folder lists for the next start.
+    fn save_folders(&mut self) {
+        let folders = saved::Folders {
+            symbols: self.state.symbol_folders.clone(),
+            sources: self.state.source_folders.clone(),
+        };
+        self.state.save_error = saved::save(&folders)
+            .err()
+            .map(|e| format!("Could not save the folders for next time: {e}"));
+    }
+
+    fn update_symbol_status(&mut self) {
+        let mut status = SymbolStatus::default();
+        let mut unnamed: HashMap<String, usize> = HashMap::new();
+        if self.found_sources.len() > 10_000 {
+            self.found_sources.clear();
+        }
+        for row in &self.state.cpu_rows {
+            if row.address == 0 {
+                continue; // kernel time
+            }
+            status.functions += 1;
+            if row.function.starts_with("0x") || row.function.contains("+0x") {
+                *unnamed.entry(row.module.clone()).or_default() += 1;
+            } else {
+                status.named += 1;
+            }
+            let Some(file) = &row.file else {
+                continue;
+            };
+            status.with_source += 1;
+            let source_map = &self.source_map;
+            let found = self.found_sources.entry(file.clone()).or_insert_with(|| {
+                let path = source_map.find(file);
+                (!std::path::Path::new(&path).is_file()).then_some(path)
+            });
+            match found {
+                None => status.source_found += 1,
+                Some(path) if !status.missing_sources.contains(path) => {
+                    status.missing_sources.push(path.clone())
+                }
+                Some(_) => {}
+            }
+        }
+        status.unnamed_modules = unnamed.into_iter().collect();
+        status
+            .unnamed_modules
+            .sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        self.state.symbol_status = status;
+    }
 }
 
 fn pdb_folder_list(roots: &[PathBuf]) -> Vec<String> {
