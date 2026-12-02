@@ -27,6 +27,12 @@ libc = "0.2"
 memmap2 = "0.9"
 object = { version = "0.40", default-features = false, features = ["read", "std"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+addr2line = { version = "0.27", features = ["loader"] }
+libc = "0.2"
+mach2 = "0.6"
+object = { version = "0.40", default-features = false, features = ["read", "std"] }
+
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "0.38.0", default-features = false, features = ["clipboard", "default_fonts", "wgpu"] }
 rfd = { version = "0.18.0", default-features = false }

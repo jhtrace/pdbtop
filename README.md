@@ -221,7 +221,7 @@ on Ctrl+C and when the console window is closed.
 
 ## Limits
 
-- x64 Windows 10 or later, or x64 Linux (CPU view only).
+- x64 Windows 10 or later, x64 Linux or macOS (CPU view only on both).
 - Native code only. .NET and other JIT code show as raw addresses.
 - A process that exits before pdbtop has seen it may show raw addresses.
 
@@ -238,6 +238,21 @@ allow it once:
 ```
 sudo setcap cap_perfmon,cap_sys_ptrace+ep ./pdbtop
 ```
+
+## macOS
+
+On macOS pdbtop samples one program at a time, the one picked in the
+window or given with `--name` or `--pid`, for the CPU view. It needs root:
+
+```
+sudo pdbtop --name myapp
+```
+
+Function names and lines come from the program's `.dSYM` (run `dsymutil`
+on it, or keep the build's object files where they are). macOS keeps
+system programs and apps signed with the hardened runtime closed even to
+root, so pdbtop works with programs you build yourself. System libraries
+show as the library name and an offset.
 
 ## Building
 

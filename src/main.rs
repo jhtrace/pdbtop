@@ -21,6 +21,8 @@ mod waits;
 // Only the Windows symbol code reads unwind data.
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod unwind;
 #[cfg(windows)]
@@ -99,7 +101,7 @@ fn main() -> ExitCode {
     windows::use_parent_console();
     // Quit quietly when the reader of a piped report goes away (`| head`)
     // instead of panicking on the failed write.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     // SAFETY: setting a signal back to its default action at startup.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
@@ -187,7 +189,15 @@ fn start_profiler(symbol_folders: &[String]) -> Result<Box<dyn System>, String> 
     Ok(Box::new(linux::LinuxSystem::start(symbol_folders)?))
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+fn start_profiler(symbol_folders: &[String]) -> Result<Box<dyn System>, String> {
+    Ok(Box::new(macos::MacSystem::start(
+        symbol_folders,
+        &Filter::default(),
+    )?))
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn start_profiler(_symbol_folders: &[String]) -> Result<Box<dyn System>, String> {
     Err("pdbtop does not support this system yet. Try --demo to see the window.".to_string())
 }
@@ -251,7 +261,26 @@ fn run_on_this_machine(options: &Options, args: &Args) -> Result<(), String> {
     show(&mut system, options, args)
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+fn run_on_this_machine(options: &Options, args: &Args) -> Result<(), String> {
+    if args.heap {
+        return Err("--heap is not available on macOS yet.".to_string());
+    }
+    if options.filter.pid.is_none() && options.filter.name.is_none() {
+        return Err(
+            "On macOS pdbtop samples one program at a time: give it with --name or --pid."
+                .to_string(),
+        );
+    }
+    let symbol_folders: Vec<String> = folder_args("--symbols", &args.symbol_paths)?
+        .iter()
+        .map(|folder| folder.display().to_string())
+        .collect();
+    let mut system = macos::MacSystem::start(&symbol_folders, &options.filter)?;
+    show(&mut system, options, args)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn run_on_this_machine(_options: &Options, _args: &Args) -> Result<(), String> {
     Err("pdbtop does not support this system yet. Try --demo to see the screen.".to_string())
 }
