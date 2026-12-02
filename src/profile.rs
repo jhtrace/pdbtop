@@ -95,19 +95,42 @@ pub enum Period {
     All,
     /// The last few seconds, to watch the program change.
     Last(usize),
+    /// A stretch picked on the chart: seconds `from..=to`, counted from
+    /// the start of pdbtop.
+    Range(usize, usize),
 }
 
-/// Seconds kept one by one for `Period::Last`.
-pub const RECENT_SECONDS: usize = 60;
+/// Seconds kept one by one, for `Period::Last` and `Period::Range`.
+pub const HISTORY_SECONDS: usize = 600;
+
+/// Distinct stacks remembered for the history before it starts over.
+const MAX_HISTORY_STACKS: usize = 2_000_000;
+
+/// One second of the history. Stacks are stored once in `Window` and
+/// referred to by number, so ten minutes stay small.
+#[derive(Default)]
+struct Second {
+    samples: u64,
+    idle_samples: u64,
+    stacks: Vec<(u32, u64)>,
+}
 
 /// The samples the table is computed from: a running total since the
-/// start (or the last reset), and the last minute second by second.
+/// start (or the last reset), and the last ten minutes second by second.
 #[derive(Default)]
 pub struct Window {
     total: Tick,
     total_seconds: usize,
-    recent: VecDeque<Tick>,
+    history: VecDeque<Second>,
+    /// The number of the next second pushed, counted from the start.
+    next: usize,
+    /// The first second after the last reset.
+    reset_at: usize,
+    stack_ids: HashMap<(u32, Vec<u64>), u32>,
+    stacks: Vec<(u32, Vec<u64>)>,
     period: Period,
+    /// The seconds of `period` added up, when it is not `All`.
+    view: Tick,
 }
 
 impl Window {
@@ -125,40 +148,116 @@ impl Window {
             *self.total.stacks.entry(key.clone()).or_default() += count;
         }
         self.total_seconds += 1;
-        if self.recent.len() == RECENT_SECONDS {
-            self.recent.pop_front();
+
+        if self.stacks.len() > MAX_HISTORY_STACKS {
+            self.history.clear();
+            self.stack_ids.clear();
+            self.stacks.clear();
         }
-        self.recent.push_back(tick);
+        let mut second = Second {
+            samples: tick.samples,
+            idle_samples: tick.idle_samples,
+            stacks: Vec::with_capacity(tick.stacks.len()),
+        };
+        for (key, count) in tick.stacks {
+            let next_id = self.stacks.len() as u32;
+            let id = *self.stack_ids.entry(key.clone()).or_insert_with(|| {
+                self.stacks.push(key);
+                next_id
+            });
+            second.stacks.push((id, count));
+        }
+        if self.history.len() == HISTORY_SECONDS {
+            self.history.pop_front();
+        }
+        self.history.push_back(second);
+        self.next += 1;
+        self.update_view();
     }
 
     pub fn set_period(&mut self, period: Period) {
         self.period = period;
+        self.update_view();
+    }
+
+    /// The number of the next second, counted from the start; the last
+    /// second pushed is one less.
+    pub fn next_second(&self) -> usize {
+        self.next
     }
 
     /// Forgets the samples of one process.
     pub fn forget(&mut self, pid: u32) {
-        for tick in std::iter::once(&mut self.total).chain(self.recent.iter_mut()) {
-            tick.stacks.retain(|(stack_pid, _), _| *stack_pid != pid);
+        self.total
+            .stacks
+            .retain(|(stack_pid, _), _| *stack_pid != pid);
+        let stacks = &self.stacks;
+        for second in &mut self.history {
+            second
+                .stacks
+                .retain(|(id, _)| stacks[*id as usize].0 != pid);
+        }
+        self.update_view();
+    }
+
+    /// Forgets the running total; counting starts again from now. The
+    /// history stays, so a stretch before the reset can still be picked.
+    pub fn reset(&mut self) {
+        self.total = Tick::default();
+        self.total_seconds = 0;
+        self.reset_at = self.next;
+        if matches!(self.period, Period::Last(_)) {
+            self.update_view();
         }
     }
 
-    /// Forgets everything; counting starts again from now.
-    pub fn reset(&mut self) {
-        *self = Window::new(self.period);
+    /// The seconds the table covers, as numbers counted from the start.
+    fn span(&self) -> std::ops::Range<usize> {
+        let kept = self.next - self.history.len();
+        let (from, to) = match self.period {
+            Period::All => (self.next - self.total_seconds, self.next),
+            Period::Last(seconds) => (
+                self.next.saturating_sub(seconds).max(self.reset_at),
+                self.next,
+            ),
+            Period::Range(from, to) => (from, to.saturating_add(1).min(self.next)),
+        };
+        from.max(kept)..to.max(from.max(kept))
+    }
+
+    fn update_view(&mut self) {
+        if self.period == Period::All {
+            self.view = Tick::default();
+            return;
+        }
+        let kept = self.next - self.history.len();
+        let mut view = Tick::default();
+        for index in self.span() {
+            let second = &self.history[index - kept];
+            view.samples += second.samples;
+            view.idle_samples += second.idle_samples;
+            for (id, count) in &second.stacks {
+                *view
+                    .stacks
+                    .entry(self.stacks[*id as usize].clone())
+                    .or_default() += count;
+            }
+        }
+        self.view = view;
     }
 
     /// The seconds the table covers.
     pub fn seconds(&self) -> usize {
         match self.period {
             Period::All => self.total_seconds,
-            Period::Last(seconds) => seconds.min(self.recent.len()),
+            _ => self.span().len(),
         }
     }
 
     fn ticks(&self) -> Box<dyn Iterator<Item = &Tick> + '_> {
         match self.period {
             Period::All => Box::new(std::iter::once(&self.total)),
-            Period::Last(seconds) => Box::new(self.recent.iter().rev().take(seconds.max(1))),
+            _ => Box::new(std::iter::once(&self.view)),
         }
     }
 
@@ -629,8 +728,18 @@ mod tests {
         window.set_period(Period::Last(5));
         assert_eq!(window.samples(), 50);
 
+        // Seconds 10 to 19, counted from 0.
+        window.set_period(Period::Range(10, 19));
+        assert_eq!(window.seconds(), 10);
+        assert_eq!(window.process_samples()[&1], 30);
+
         window.reset();
+        window.set_period(Period::Last(5));
         assert_eq!(window.samples(), 0);
+        // A stretch from before the reset can still be picked.
+        window.set_period(Period::Range(10, 19));
+        assert_eq!(window.samples(), 100);
+        window.set_period(Period::All);
         assert_eq!(window.seconds(), 0);
     }
 }

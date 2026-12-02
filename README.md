@@ -52,6 +52,11 @@ recent past, and `Reset` starts counting again from now, for example right
 before you start the slow part of your program. In the terminal and the
 text report, `--window 5` shows only the last 5 seconds.
 
+To look at one stretch of time, drag across the CPU or memory chart. The
+table, call stacks and waits then cover only those seconds, so a spike can
+be picked apart after it is over. The last ten minutes are kept for this.
+`All` goes back to everything.
+
 PDB and source folders can be added in the window, or given with
 `--symbols` and `--source` (see [Symbols](#symbols)).
 

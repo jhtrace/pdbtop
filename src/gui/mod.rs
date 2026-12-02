@@ -14,7 +14,7 @@ use eframe::egui::{
 };
 
 use crate::folders;
-use crate::profile::{Location, Period};
+use crate::profile::{HISTORY_SECONDS, Location, Period};
 use crate::waits::duration_text;
 use theme::*;
 use worker::{Command, Model, PathView, RowKey, View, megabytes};
@@ -64,6 +64,8 @@ struct App {
     scrolled_to: Option<(String, u32)>,
     /// The bottom left panel shows the stack frame instead of call stacks.
     show_frame: bool,
+    /// Where a drag across a chart started, as a second number.
+    drag_from: Option<usize>,
 }
 
 impl App {
@@ -81,6 +83,7 @@ impl App {
             folder_error: None,
             scrolled_to: None,
             show_frame: false,
+            drag_from: None,
         }
     }
 
@@ -461,7 +464,7 @@ impl App {
                 bottom: 6,
             })
             .show(ui, |ui| {
-                charts(ui, model);
+                self.charts(ui, model);
                 ui.add_space(10.0);
                 match model.view {
                     View::Cpu => self.cpu_table(ui, model),
@@ -973,109 +976,172 @@ fn paint_cells(
     }
 }
 
-fn charts(ui: &mut Ui, model: &Model) {
-    let width = ui.available_width();
-    let gap = 12.0;
-    let half = (width - gap) / 2.0;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        let title = match &model.selected_name {
-            Some(name) => format!(
-                "CPU  ·  machine {:.0}%  ·  {name}",
-                last(&model.busy_history)
-            ),
-            None => format!("CPU  ·  machine {:.0}%", last(&model.busy_history)),
-        };
-        chart(
-            ui,
-            half,
-            &title,
-            &[
+impl App {
+    /// The CPU and memory charts. Dragging across either picks a stretch
+    /// of time for the table.
+    fn charts(&mut self, ui: &mut Ui, model: &Model) {
+        let width = ui.available_width();
+        let gap = 12.0;
+        let half = (width - gap) / 2.0;
+        let mut picked = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            let title = match &model.selected_name {
+                Some(name) => format!(
+                    "CPU  ·  machine {:.0}%  ·  {name}",
+                    last(&model.busy_history)
+                ),
+                None => format!("CPU  ·  machine {:.0}%", last(&model.busy_history)),
+            };
+            let series = [
                 (&model.busy_history, MACHINE),
                 (&model.process_history, CPU),
-            ],
-            100.0,
-            "%",
-        );
-        let (title, top) = match model.private_bytes {
-            Some(bytes) => (
-                format!("Memory  ·  {} private", megabytes(bytes)),
-                model.memory_history.iter().copied().fold(1.0, f32::max) * 1.25,
-            ),
-            None => ("Memory  ·  pick a process".to_string(), 1.0),
-        };
-        chart(
-            ui,
-            half,
-            &title,
-            &[(&model.memory_history, HEAP)],
-            top,
-            " MB",
-        );
-    });
+            ];
+            let chart = Chart {
+                title: &title,
+                series: &series,
+                top: 100.0,
+                unit: "%",
+            };
+            picked = picked.or(chart.show(ui, half, model, &mut self.drag_from));
+            let (title, top) = match model.private_bytes {
+                Some(bytes) => (
+                    format!("Memory  ·  {} private", megabytes(bytes)),
+                    model.memory_history.iter().copied().fold(1.0, f32::max) * 1.25,
+                ),
+                None => ("Memory  ·  pick a process".to_string(), 1.0),
+            };
+            let series = [(&model.memory_history, HEAP)];
+            let chart = Chart {
+                title: &title,
+                series: &series,
+                top,
+                unit: " MB",
+            };
+            picked = picked.or(chart.show(ui, half, model, &mut self.drag_from));
+        });
+        if let Some(period) = picked {
+            self.send(Command::SetPeriod(period));
+        }
+    }
 }
 
-fn chart(
-    ui: &mut Ui,
-    width: f32,
-    title: &str,
-    series: &[(&std::collections::VecDeque<f32>, Color32)],
+struct Chart<'a> {
+    title: &'a str,
+    series: &'a [(&'a std::collections::VecDeque<f32>, Color32)],
     top: f32,
-    unit: &str,
-) {
-    let (rect, _) = ui.allocate_exact_size(vec2(width, CHART_HEIGHT), Sense::hover());
-    let painter = ui.painter();
-    painter.rect(
-        rect,
-        4.0,
-        SIDE,
-        Stroke::new(1.0, BORDER),
-        egui::StrokeKind::Inside,
-    );
-    painter.text(
-        rect.left_top() + vec2(10.0, 8.0),
-        Align2::LEFT_TOP,
-        title,
-        FontId::proportional(12.0),
-        TEXT_DIM,
-    );
-    painter.text(
-        rect.right_top() + vec2(-10.0, 8.0),
-        Align2::RIGHT_TOP,
-        format!("{top:.0}{unit}"),
-        FontId::monospace(10.5),
-        TEXT_FAINT,
-    );
+    unit: &'a str,
+}
 
-    let plot = Rect::from_min_max(
-        rect.left_top() + vec2(10.0, 28.0),
-        rect.right_bottom() - vec2(10.0, 8.0),
-    );
-    for fraction in [0.0, 0.5, 1.0] {
-        let y = plot.bottom() - plot.height() * fraction;
-        painter.hline(
-            plot.x_range(),
-            y,
-            Stroke::new(1.0, Color32::from_rgb(0x2a, 0x2a, 0x2a)),
+impl Chart<'_> {
+    /// Draws the chart, one point per second, the newest on the right.
+    /// Returns the stretch the user dragged across, if they just did.
+    fn show(
+        &self,
+        ui: &mut Ui,
+        width: f32,
+        model: &Model,
+        drag_from: &mut Option<usize>,
+    ) -> Option<Period> {
+        let (rect, response) = ui.allocate_exact_size(vec2(width, CHART_HEIGHT), Sense::drag());
+        let response = response.on_hover_text("Drag across the chart to look at only that stretch");
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            4.0,
+            SIDE,
+            Stroke::new(1.0, BORDER),
+            egui::StrokeKind::Inside,
         );
-    }
-    let slots = 120.0;
-    for (history, color) in series {
-        if history.len() < 2 {
-            continue;
+        painter.text(
+            rect.left_top() + vec2(10.0, 8.0),
+            Align2::LEFT_TOP,
+            self.title,
+            FontId::proportional(12.0),
+            TEXT_DIM,
+        );
+        painter.text(
+            rect.right_top() + vec2(-10.0, 8.0),
+            Align2::RIGHT_TOP,
+            format!("{:.0}{}", self.top, self.unit),
+            FontId::monospace(10.5),
+            TEXT_FAINT,
+        );
+
+        let plot = Rect::from_min_max(
+            rect.left_top() + vec2(10.0, 28.0),
+            rect.right_bottom() - vec2(10.0, 8.0),
+        );
+        for fraction in [0.0, 0.5, 1.0] {
+            let y = plot.bottom() - plot.height() * fraction;
+            painter.hline(
+                plot.x_range(),
+                y,
+                Stroke::new(1.0, Color32::from_rgb(0x2a, 0x2a, 0x2a)),
+            );
         }
-        let start = slots - history.len() as f32;
-        let points: Vec<Pos2> = history
-            .iter()
-            .enumerate()
-            .map(|(index, value)| {
-                let x = plot.left() + plot.width() * (start + index as f32) / (slots - 1.0);
-                let y = plot.bottom() - plot.height() * (value / top).clamp(0.0, 1.0);
-                Pos2::new(x, y)
-            })
-            .collect();
-        painter.add(egui::Shape::line(points, Stroke::new(1.5, *color)));
+
+        // Slot k (0 on the left) shows second `first + k`, counted from
+        // the start of pdbtop; the newest second is on the right. The chart
+        // fills up over the first minute, then widens to the whole history.
+        let slots = model.history_end.clamp(60, HISTORY_SECONDS) as f32;
+        let first = model.history_end as f32 - slots;
+        let x_of =
+            |second: usize| plot.left() + plot.width() * (second as f32 - first) / (slots - 1.0);
+        let second_at = |x: f32| {
+            let slot = ((x - plot.left()) / plot.width() * (slots - 1.0)).round();
+            (first + slot.clamp(0.0, slots - 1.0)).max(0.0) as usize
+        };
+
+        let mut picked = None;
+        if let Some(pointer) = response.interact_pointer_pos() {
+            if response.drag_started() {
+                *drag_from = Some(second_at(pointer.x));
+            }
+            if let Some(from) = *drag_from {
+                let to = second_at(pointer.x);
+                shade(painter, plot, x_of(from.min(to)), x_of(from.max(to)));
+                if response.drag_stopped() {
+                    if from != to {
+                        picked = Some(Period::Range(from.min(to), from.max(to)));
+                    }
+                    *drag_from = None;
+                }
+            }
+        } else if let Period::Range(from, to) = model.period {
+            shade(painter, plot, x_of(from), x_of(to));
+        }
+
+        for (history, color) in self.series {
+            if history.len() < 2 {
+                continue;
+            }
+            let shown = history.len().min(slots as usize);
+            let start = slots - shown as f32;
+            let points: Vec<Pos2> = history
+                .iter()
+                .skip(history.len() - shown)
+                .enumerate()
+                .map(|(index, value)| {
+                    let x = plot.left() + plot.width() * (start + index as f32) / (slots - 1.0);
+                    let y = plot.bottom() - plot.height() * (value / self.top).clamp(0.0, 1.0);
+                    Pos2::new(x, y)
+                })
+                .collect();
+            painter.add(egui::Shape::line(points, Stroke::new(1.5, *color)));
+        }
+        picked
     }
+}
+
+/// Marks the picked stretch on a chart.
+fn shade(painter: &egui::Painter, plot: Rect, left: f32, right: f32) {
+    let left = left.clamp(plot.left(), plot.right());
+    let right = right.clamp(plot.left(), plot.right()).max(left + 2.0);
+    let area = Rect::from_x_y_ranges(left..=right, plot.y_range());
+    painter.rect_filled(area, 0.0, ACCENT.gamma_multiply(0.25));
+    painter.vline(left, plot.y_range(), Stroke::new(1.0, ACCENT));
+    painter.vline(right, plot.y_range(), Stroke::new(1.0, ACCENT));
 }
 
 fn last(history: &std::collections::VecDeque<f32>) -> f32 {
@@ -1451,6 +1517,10 @@ fn status_bar(ui: &mut Ui, model: &Model) {
             ui.label(white(match model.period {
                 Period::All => format!("everything since start  {}", clock(model.seconds)),
                 Period::Last(seconds) => format!("last {seconds} s"),
+                Period::Range(from, to) => {
+                    let ago = model.history_end.saturating_sub(to + 1);
+                    format!("picked {}, ending {} ago", clock(to + 1 - from), clock(ago))
+                }
             }));
         });
     });

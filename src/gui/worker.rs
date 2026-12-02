@@ -16,14 +16,14 @@ use eframe::egui;
 use crate::folders;
 use crate::memory::{HeapRow, build_heap_report, heap_call_paths};
 use crate::profile::{
-    CallPath, Filter, Location, Period, Row, StackFrame, Window, build_report, call_paths,
+    CallPath, Filter, HISTORY_SECONDS, Location, Period, Row, StackFrame, Window, build_report,
+    call_paths,
 };
 use crate::source::{self, SourceLine, SourceMap};
 use crate::ui::System;
 use crate::waits::{WaitPath, WaitRow, WaitWindow, build_wait_report, duration_text, wait_paths};
 
 const REFRESH: Duration = Duration::from_secs(1);
-const HISTORY: usize = 120;
 const CALL_PATHS_SHOWN: usize = 8;
 const SOURCE_CONTEXT: u32 = 60;
 
@@ -102,6 +102,9 @@ pub struct Model {
 
     pub busy_percent: f64,
     pub period: Period,
+    /// The number of the next second, counted from the start; the charts
+    /// end just before it.
+    pub history_end: usize,
     /// Seconds the table covers.
     pub seconds: usize,
     /// Whole machine CPU %, oldest first, one point a second.
@@ -155,6 +158,7 @@ pub fn spawn(
             ctx,
             window: Window::new(settings.period),
             wait_window: WaitWindow::new(settings.period),
+            stale_waits: 0,
             source_map: SourceMap::new(&settings.source_maps, settings.source_folders.clone())
                 .unwrap_or_default(),
             state: Model {
@@ -172,11 +176,17 @@ pub fn spawn(
     })
 }
 
+/// Seconds between a wait ending and the tracker handing it out.
+const WAITS_DELAY: usize = 2;
+
 struct Worker {
     model: Arc<Mutex<Model>>,
     ctx: egui::Context,
     window: Window,
     wait_window: WaitWindow,
+    /// Wait ticks still to drop after a pause: they hold waits from the
+    /// paused seconds, which have no place in the history.
+    stale_waits: usize,
     source_map: SourceMap,
     /// The model being built; copied out on publish.
     state: Model,
@@ -222,7 +232,13 @@ impl Worker {
                 self.record_history(&tick, system.as_mut());
                 self.window.push(tick);
                 if let Some(waits) = waits {
-                    self.wait_window.push(waits);
+                    if self.stale_waits > 0 {
+                        self.stale_waits -= 1;
+                    } else {
+                        // Waits come out about two seconds after they end.
+                        let second = self.window.next_second().saturating_sub(1 + WAITS_DELAY);
+                        self.wait_window.push(second, waits);
+                    }
                 }
                 self.refresh(system.as_mut());
             }
@@ -310,7 +326,7 @@ impl Worker {
                 state.wait_error = None;
                 state.wait_pid = None;
                 system.stop_waits();
-                self.wait_window.reset();
+                self.wait_window.clear();
                 if on && let Some(pid) = state.selected {
                     match system.start_waits(&[pid]) {
                         Ok(()) => state.wait_pid = Some(pid),
@@ -318,7 +334,12 @@ impl Worker {
                     }
                 }
             }
-            Command::Pause(paused) => state.paused = paused,
+            Command::Pause(paused) => {
+                if state.paused && !paused {
+                    self.stale_waits = WAITS_DELAY + 1;
+                }
+                state.paused = paused;
+            }
         }
     }
 
@@ -356,6 +377,7 @@ impl Worker {
         let report = build_report(&self.window, &filter, system);
         self.state.busy_percent = report.busy_percent;
         self.state.seconds = report.seconds;
+        self.state.history_end = self.window.next_second();
         self.state.cpu_rows = report.rows;
         self.forget_reused_pids(system);
         self.state.processes = process_rows(&self.window, system);
@@ -578,7 +600,7 @@ fn pdb_folder_list(roots: &[PathBuf]) -> Vec<String> {
 }
 
 fn push_limited(history: &mut VecDeque<f32>, value: f32) {
-    if history.len() == HISTORY {
+    if history.len() == HISTORY_SECONDS {
         history.pop_front();
     }
     history.push_back(value);

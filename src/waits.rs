@@ -13,7 +13,7 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
 
-use crate::profile::{CallPath, Filter, Location, Period, RECENT_SECONDS, Resolver, is_kernel};
+use crate::profile::{CallPath, Filter, HISTORY_SECONDS, Location, Period, Resolver, is_kernel};
 
 /// Events reach us out of order across CPUs, so they are held this long
 /// and sorted before they are paired up.
@@ -312,12 +312,17 @@ impl WaitTracker {
     }
 }
 
-/// Waits since the start (or the last reset) and over the last minute,
-/// like `profile::Window`.
+/// Waits since the start (or the last reset) and over the last ten
+/// minutes, like `profile::Window`.
 #[derive(Default)]
 pub struct WaitWindow {
     total: WaitTick,
-    recent: VecDeque<WaitTick>,
+    total_seconds: usize,
+    /// Each second's waits, with the second's number counted from the
+    /// start of pdbtop (the same numbers `profile::Window` uses).
+    history: VecDeque<(usize, WaitTick)>,
+    next: usize,
+    reset_at: usize,
     period: Period,
 }
 
@@ -329,7 +334,7 @@ impl WaitWindow {
         }
     }
 
-    pub fn push(&mut self, tick: WaitTick) {
+    pub fn push(&mut self, second: usize, tick: WaitTick) {
         for (key, stats) in &tick.waits {
             self.total
                 .waits
@@ -337,31 +342,55 @@ impl WaitWindow {
                 .or_default()
                 .merge(stats);
         }
-        if self.recent.len() == RECENT_SECONDS {
-            self.recent.pop_front();
+        self.total_seconds += 1;
+        if self.history.len() == HISTORY_SECONDS {
+            self.history.pop_front();
         }
-        self.recent.push_back(tick);
+        self.history.push_back((second, tick));
+        self.next = second + 1;
     }
 
     pub fn set_period(&mut self, period: Period) {
         self.period = period;
     }
 
+    /// Forgets the running total; the history stays for picking a stretch.
     pub fn reset(&mut self) {
+        self.total = WaitTick::default();
+        self.total_seconds = 0;
+        self.reset_at = self.next;
+    }
+
+    /// Forgets everything, for a new recording.
+    pub fn clear(&mut self) {
         *self = WaitWindow::new(self.period);
     }
 
-    fn waits(&self) -> Box<dyn Iterator<Item = (&WaitKey, &WaitStats)> + '_> {
+    fn span(&self) -> std::ops::RangeInclusive<usize> {
         match self.period {
-            Period::All => Box::new(self.total.waits.iter()),
-            Period::Last(seconds) => Box::new(
-                self.recent
-                    .iter()
-                    .rev()
-                    .take(seconds.max(1))
-                    .flat_map(|tick| tick.waits.iter()),
-            ),
+            Period::All => 0..=usize::MAX,
+            Period::Last(seconds) => {
+                self.next.saturating_sub(seconds).max(self.reset_at)..=usize::MAX
+            }
+            Period::Range(from, to) => from..=to,
         }
+    }
+
+    fn ticks(&self) -> Box<dyn Iterator<Item = &WaitTick> + '_> {
+        if self.period == Period::All {
+            return Box::new(std::iter::once(&self.total));
+        }
+        let span = self.span();
+        Box::new(
+            self.history
+                .iter()
+                .filter(move |(second, _)| span.contains(second))
+                .map(|(_, tick)| tick),
+        )
+    }
+
+    fn waits(&self) -> impl Iterator<Item = (&WaitKey, &WaitStats)> {
+        self.ticks().flat_map(|tick| tick.waits.iter())
     }
 }
 
@@ -780,7 +809,7 @@ mod tests {
         lock_wait(&mut tracker, 2 * SECOND);
         tracker.switched(10 * SECOND, 1, 2, false);
         let mut window = WaitWindow::new(Period::All);
-        window.push(tracker.take_tick());
+        window.push(0, tracker.take_tick());
 
         let rows = build_wait_report(&window, &Filter::default(), &mut FakeResolver);
         assert_eq!(rows.len(), 1);

@@ -94,7 +94,7 @@ fn take_waits(system: &mut dyn System, waits: &mut Option<WaitWindow>) {
     if let Some(tick) = system.take_waits() {
         waits
             .get_or_insert_with(|| WaitWindow::new(Period::All))
-            .push(tick);
+            .push(0, tick);
     }
 }
 
