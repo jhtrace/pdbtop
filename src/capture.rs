@@ -101,6 +101,10 @@ pub struct Taped {
     recording: Recording,
     ids: HashMap<(u32, Vec<u64>), StackId>,
     watched: Option<u32>,
+    /// Waits taken since the last second, as waits can be taken more
+    /// than once per second.
+    waits: WaitTick,
+    paused: bool,
 }
 
 impl Taped {
@@ -110,6 +114,8 @@ impl Taped {
             recording: Recording::default(),
             ids: HashMap::new(),
             watched,
+            waits: WaitTick::default(),
+            paused: false,
         }
     }
 
@@ -266,13 +272,24 @@ impl Resolver for Taped {
 impl System for Taped {
     fn take_tick(&mut self) -> Tick {
         let tick = self.inner.take_tick();
-        self.push_second(&tick);
+        if !self.paused {
+            self.push_second(&tick);
+            self.waits = WaitTick::default();
+        }
         tick
     }
     fn take_waits(&mut self) -> Option<WaitTick> {
         let waits = self.inner.take_waits()?;
-        self.record_waits(&waits);
+        if !self.paused {
+            self.waits.merge(&waits);
+            let merged = std::mem::take(&mut self.waits);
+            self.record_waits(&merged);
+            self.waits = merged;
+        }
         Some(waits)
+    }
+    fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
     }
     fn memory(&mut self, pid: u32) -> Option<Memory> {
         self.inner.memory(pid)
@@ -326,6 +343,8 @@ pub struct Replay {
     names: HashMap<u32, String>,
     /// The next second to hand out.
     next: usize,
+    /// Every second has been handed out.
+    ended: bool,
     heap_on: bool,
 }
 
@@ -353,6 +372,7 @@ impl Replay {
             symbols,
             names,
             next: 0,
+            ended: false,
             heap_on: false,
         })
     }
@@ -410,10 +430,10 @@ impl Resolver for Replay {
 
 impl System for Replay {
     fn take_tick(&mut self) -> Tick {
-        // Past the end `current` finds nothing, so nothing is played twice.
-        let seconds = self.recording.seconds.len();
+        // Past the end the last second stays current, for memory and
+        // threads, but nothing is played twice.
         let Some(second) = self.recording.seconds.get(self.next) else {
-            self.next = seconds + 1;
+            self.ended = true;
             return Tick::default();
         };
         let mut tick = Tick {
@@ -438,6 +458,9 @@ impl System for Replay {
     fn take_waits(&mut self) -> Option<WaitTick> {
         if self.next == 0 {
             return None;
+        }
+        if self.ended {
+            return Some(WaitTick::default());
         }
         let Some(waits) = self.current().and_then(|s| s.waits.as_ref()) else {
             return Some(WaitTick::default());
@@ -589,6 +612,51 @@ mod tests {
         let (pid, frames) = ticks[0].stacks.keys().next().unwrap().clone();
         let mut demo = DemoSystem::new(false);
         assert_eq!(replay.locate(pid, frames[0]), demo.locate(pid, frames[0]));
+    }
+
+    #[test]
+    fn nothing_is_kept_while_paused() {
+        let mut taped = Taped::new(Box::new(DemoSystem::new(false)), Some(4242));
+        taped.take_tick();
+        taped.set_paused(true);
+        taped.take_tick();
+        taped.take_tick();
+        assert_eq!(taped.recording.seconds.len(), 1);
+    }
+
+    #[test]
+    fn waits_taken_twice_in_a_second_add_up() {
+        let mut taped = Taped::new(Box::new(DemoSystem::new(false)), Some(4242));
+        taped.start_waits(&[4242]).unwrap();
+        taped.take_tick();
+        let first = taped.take_waits().unwrap();
+        let second = taped.take_waits().unwrap();
+        let count = |tick: &WaitTick| tick.waits.values().map(|s| s.count).sum::<u64>();
+        let saved = taped
+            .recording
+            .seconds
+            .back()
+            .unwrap()
+            .waits
+            .as_ref()
+            .unwrap();
+        let saved: u64 = saved.waits.iter().map(|w| w.2.count).sum();
+        assert_eq!(saved, count(&first) + count(&second));
+    }
+
+    #[test]
+    fn the_last_second_stays_after_the_end() {
+        let mut taped = Taped::new(Box::new(DemoSystem::new(false)), Some(4242));
+        taped.take_tick();
+        let path = std::env::temp_dir().join(format!("pdbtop-end-{}.pdbtop", std::process::id()));
+        taped.save(&path).unwrap();
+        let mut replay = Replay::open(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        replay.take_tick();
+        assert_eq!(replay.take_tick().samples, 0);
+        assert_eq!(replay.take_tick().samples, 0);
+        assert!(replay.memory(4242).is_some());
+        assert!(!replay.threads(4242).is_empty());
     }
 
     #[test]

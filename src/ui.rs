@@ -85,6 +85,8 @@ pub trait System: Resolver {
     fn replay_seconds(&self) -> usize {
         0
     }
+    /// While paused the screen stays frozen, so nothing is kept for saving.
+    fn set_paused(&mut self, _paused: bool) {}
 }
 
 pub struct Options {

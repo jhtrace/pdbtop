@@ -450,6 +450,7 @@ impl Worker {
 
     /// Takes one second of samples and waits. False when paused.
     fn step(&mut self, system: &mut dyn System) -> bool {
+        system.set_paused(self.state.paused);
         let tick = system.take_tick();
         let waits = system.take_waits();
         if self.state.paused {
