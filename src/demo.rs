@@ -5,6 +5,7 @@ use crate::events::HeapEvent;
 use crate::memory::{HeapLedger, HeapSnapshot};
 use crate::profile::{Location, Resolver, StackFrame, Tick, Variable};
 use crate::ui::{Memory, System};
+use crate::waits::{WaitKey, WaitStats, WaitTick};
 
 const DEMO_PID: u32 = 4242;
 const SAMPLES_PER_SECOND: u64 = 8 * 1000;
@@ -23,7 +24,25 @@ const FUNCTIONS: &[(u64, &str, &str, u32)] = &[
         r"minkernel\crts\ucrt\src\appcrt\heap\malloc.cpp",
         25,
     ),
+    (0x8000, "Cache::Lookup", r"C:\src\demo\cache.cpp", 22),
+    (0xD000, "WorkQueue::Pop", r"C:\src\demo\queue.cpp", 61),
+    (0xE000, "WorkQueue::Push", r"C:\src\demo\queue.cpp", 35),
+    (0xF000, "Logger::Flush", r"C:\src\demo\logger.cpp", 77),
 ];
+
+/// System functions the demo threads wait in, without source lines.
+const SYSTEM_FUNCTIONS: &[(u64, &str, &str)] = &[
+    (0xA000, "RtlAcquireSRWLockExclusive", "ntdll.dll"),
+    (0xA800, "RtlReleaseSRWLockExclusive", "ntdll.dll"),
+    (0xB000, "SleepConditionVariableSRW", "KernelBase.dll"),
+    (0xB800, "WakeConditionVariable", "KernelBase.dll"),
+    (0xC000, "WriteFile", "KernelBase.dll"),
+];
+
+const KERNEL: u64 = 0xFFFF_F800_0000_1000;
+
+/// (waiting stack, waking stack, count, total ns, longest ns).
+type DemoWait<'a> = (&'a [u64], Option<&'a [u64]>, u64, u64, u64);
 
 const PROCESSES: &[(u32, &str)] = &[
     (4, "System"),
@@ -40,6 +59,7 @@ pub struct DemoSystem {
     second: u64,
     heap: Option<HeapLedger>,
     next_address: u64,
+    waits: bool,
 }
 
 impl DemoSystem {
@@ -48,6 +68,7 @@ impl DemoSystem {
             second: 0,
             heap: heap.then(HeapLedger::default),
             next_address: 0x1_0000_0000,
+            waits: false,
         }
     }
 
@@ -79,6 +100,17 @@ impl DemoSystem {
 
 impl Resolver for DemoSystem {
     fn locate(&mut self, _pid: u32, address: u64) -> Location {
+        if let Some((_, function, module)) = SYSTEM_FUNCTIONS
+            .iter()
+            .find(|(start, ..)| address >= *start && address < start + 0x800)
+        {
+            return Location {
+                function: function.to_string(),
+                module: module.to_string(),
+                file: None,
+                line: 0,
+            };
+        }
         let entry = FUNCTIONS
             .iter()
             .find(|(start, ..)| address >= *start && address < start + 0x1000);
@@ -160,7 +192,7 @@ impl System for DemoSystem {
             (&[0x3001, 0x4003, 0x5000], 200 + wave * 60),
             (&[0x2010, 0x4001, 0x5000], 250),
             (&[0x4005, 0x5000], 120),
-            (&[0xFFFF_F800_0000_1000, 0x4002, 0x5000], 80),
+            (&[KERNEL, 0x4002, 0x5000], 80),
         ];
 
         let mut tick = Tick::default();
@@ -203,6 +235,64 @@ impl System for DemoSystem {
     }
 
     fn set_symbol_folders(&mut self, _folders: &[String]) {}
+
+    fn start_waits(&mut self, _pids: &[u32]) -> Result<(), String> {
+        self.waits = true;
+        Ok(())
+    }
+
+    fn stop_waits(&mut self) {
+        self.waits = false;
+    }
+
+    /// Workers wait for the queue, the scanner waits for the cache lock
+    /// that inserts hold, and the logger waits for the disk.
+    fn take_waits(&mut self) -> Option<WaitTick> {
+        if !self.waits {
+            return None;
+        }
+        let wave = self.second % 10;
+        let ms = 1_000_000;
+        let waits: &[DemoWait] = &[
+            (
+                &[KERNEL, 0xA004, 0x8004, 0x4001, 0x5000],
+                Some(&[KERNEL, 0xA804, 0x6003, 0x4001, 0x5000]),
+                120,
+                (380 + wave * 40) * ms,
+                14 * ms,
+            ),
+            (
+                &[KERNEL, 0xB004, 0xD002, 0x5000],
+                Some(&[KERNEL, 0xB804, 0xE001, 0x4001, 0x5000]),
+                900,
+                2100 * ms,
+                9 * ms,
+            ),
+            (
+                &[KERNEL, 0xC004, 0xF003, 0x5000],
+                Some(&[KERNEL]),
+                40,
+                150 * ms,
+                22 * ms,
+            ),
+        ];
+        let mut tick = WaitTick::default();
+        for (frames, waker, count, total, longest) in waits {
+            tick.waits.insert(
+                WaitKey {
+                    pid: DEMO_PID,
+                    frames: frames.to_vec(),
+                    waker: waker.map(|w| (DEMO_PID, w.to_vec())),
+                },
+                WaitStats {
+                    count: *count,
+                    total: *total,
+                    longest: *longest,
+                },
+            );
+        }
+        Some(tick)
+    }
 }
 
 #[cfg(test)]

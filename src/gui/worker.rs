@@ -20,6 +20,7 @@ use crate::profile::{
 };
 use crate::source::{self, SourceLine, SourceMap};
 use crate::ui::System;
+use crate::waits::{WaitPath, WaitRow, WaitWindow, build_wait_report, duration_text, wait_paths};
 
 const REFRESH: Duration = Duration::from_secs(1);
 const HISTORY: usize = 120;
@@ -46,6 +47,7 @@ pub enum View {
     #[default]
     Cpu,
     Heap,
+    Waits,
 }
 
 /// Identifies a table row across refreshes.
@@ -67,6 +69,7 @@ pub enum Command {
     SetSymbolFolders(Vec<PathBuf>),
     SetSourceFolders(Vec<PathBuf>),
     TrackHeap(bool),
+    TrackWaits(bool),
     Pause(bool),
 }
 
@@ -121,6 +124,13 @@ pub struct Model {
     pub heap_dropped: u64,
     pub heap_error: Option<String>,
 
+    pub wait_rows: Vec<WaitRow>,
+    /// The process whose waits are being recorded.
+    pub wait_pid: Option<u32>,
+    pub wait_error: Option<String>,
+    /// For the selected wait: the code that woke it, most waiting first.
+    pub wakers: Vec<PathView>,
+
     pub row: Option<RowKey>,
     pub paths: Vec<PathView>,
     pub frame: Option<Location>,
@@ -144,6 +154,7 @@ pub fn spawn(
             model,
             ctx,
             window: Window::new(settings.period),
+            wait_window: WaitWindow::new(settings.period),
             source_map: SourceMap::new(&settings.source_maps, settings.source_folders.clone())
                 .unwrap_or_default(),
             state: Model {
@@ -164,6 +175,7 @@ struct Worker {
     model: Arc<Mutex<Model>>,
     ctx: egui::Context,
     window: Window,
+    wait_window: WaitWindow,
     source_map: SourceMap,
     /// The model being built; copied out on publish.
     state: Model,
@@ -202,9 +214,13 @@ impl Worker {
                 }
             }
             let tick = system.take_tick();
+            let waits = system.take_waits();
             if !self.state.paused {
                 self.record_history(&tick, system.as_mut());
                 self.window.push(tick);
+                if let Some(waits) = waits {
+                    self.wait_window.push(waits);
+                }
                 self.refresh(system.as_mut());
             }
         }
@@ -270,9 +286,25 @@ impl Worker {
             }
             Command::SetPeriod(period) => {
                 self.window.set_period(period);
+                self.wait_window.set_period(period);
                 state.period = period;
             }
-            Command::Reset => self.window.reset(),
+            Command::Reset => {
+                self.window.reset();
+                self.wait_window.reset();
+            }
+            Command::TrackWaits(on) => {
+                state.wait_error = None;
+                state.wait_pid = None;
+                system.stop_waits();
+                self.wait_window.reset();
+                if on && let Some(pid) = state.selected {
+                    match system.start_waits(&[pid]) {
+                        Ok(()) => state.wait_pid = Some(pid),
+                        Err(error) => state.wait_error = Some(error),
+                    }
+                }
+            }
             Command::Pause(paused) => state.paused = paused,
         }
     }
@@ -333,8 +365,21 @@ impl Worker {
             }
         }
 
+        self.state.wait_rows = match self.state.wait_pid {
+            Some(pid) => build_wait_report(
+                &self.wait_window,
+                &Filter {
+                    pid: Some(pid),
+                    name: None,
+                },
+                system,
+            ),
+            None => Vec::new(),
+        };
+
         // Call stacks and source for the selected row.
         let mut paths = Vec::new();
+        let mut wakers = Vec::new();
         let mut hot = None;
         let mut address = None;
         if let Some(key) = &self.state.row {
@@ -372,9 +417,35 @@ impl Worker {
                             .collect();
                     }
                 }
+                View::Waits => {
+                    if let Some(row) = self
+                        .state
+                        .wait_rows
+                        .iter()
+                        .find(|r| same_row(key, r.pid, &r.function, &r.module))
+                    {
+                        hot = Some((row.file.clone(), row.line));
+                        address = Some(row.address);
+                        paths = wait_paths(&self.wait_window, row, false, system, CALL_PATHS_SHOWN)
+                            .into_iter()
+                            .map(|path| wait_path_view(path, None))
+                            .collect();
+                        wakers = wait_paths(&self.wait_window, row, true, system, CALL_PATHS_SHOWN)
+                            .into_iter()
+                            .map(|path| {
+                                let who = match path.pid {
+                                    0 => "the kernel: a timer or finished I/O".to_string(),
+                                    pid => format!("{} ({pid})", system.process_name(pid)),
+                                };
+                                wait_path_view(path, Some(who))
+                            })
+                            .collect();
+                    }
+                }
             }
         }
         self.state.paths = paths;
+        self.state.wakers = wakers;
         self.update_stack_frame(address, system);
         if let Some(frame) = &self.state.frame {
             hot = Some((frame.file.clone(), frame.line));
@@ -426,6 +497,21 @@ impl Worker {
 
 fn same_row(key: &RowKey, pid: u32, function: &str, module: &str) -> bool {
     key.pid == pid && key.function == function && key.module == module
+}
+
+fn wait_path_view(path: WaitPath, who: Option<String>) -> PathView {
+    let amount = format!(
+        "{} over {} waits",
+        duration_text(path.stats.total),
+        path.stats.count
+    );
+    PathView {
+        amount: match who {
+            Some(who) => format!("{who} · {amount}"),
+            None => amount,
+        },
+        frames: path.frames,
+    }
 }
 
 fn path_view(path: CallPath, amount: impl Fn(u64) -> String) -> PathView {

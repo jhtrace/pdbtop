@@ -68,8 +68,26 @@ jobs:
           if ($first -notmatch "keep_buffers") { throw "expected keep_buffers to hold the most memory, got: $first" }
           if ($first -notmatch "busy.cpp:") { throw "expected a source line in busy.cpp, got: $first" }
 
+      - name: Find the lock wait and the code holding the lock with pdbtop --waits
+        shell: pwsh
+        run: |
+          $busy = Start-Process -FilePath tests\busy\busy.exe -ArgumentList 30, lock -PassThru
+          Start-Sleep -Seconds 2
+          .\target\release\pdbtop.exe --name busy --waits --seconds 5 --top 8 | Tee-Object -FilePath waits.txt
+          Stop-Process -Id $busy.Id -ErrorAction SilentlyContinue
+
+          $lines = Get-Content waits.txt
+          $row = $lines | Where-Object { $_ -match "wait_for_lock" -and $_ -match "busy.cpp:" } | Select-Object -First 1
+          if (-not $row) { throw "no wait in wait_for_lock in the report" }
+          if ($row -notmatch "\slock\s") { throw "expected the wait to be named a lock, got: $row" }
+          $most = $lines | Where-Object { $_ -match "^Most waiting:" } | Select-Object -First 1
+          if ($most -notmatch "wait_for_lock") { throw "expected wait_for_lock to wait the most, got: $most" }
+          $start = [array]::IndexOf($lines, $most)
+          $wakers = $lines[$start..($lines.Count - 1)] -join "`n"
+          if ($wakers -notmatch "hold_lock") { throw "expected hold_lock among the code that woke it" }
+
       - name: Demo mode runs
-        run: .\target\release\pdbtop.exe --demo --heap --seconds 2
+        run: .\target\release\pdbtop.exe --demo --heap --waits --seconds 2
 
       - name: The window opens and stays up
         shell: pwsh

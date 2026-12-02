@@ -14,6 +14,9 @@ mod profile;
 mod source;
 mod text;
 mod ui;
+// Recording waits is only implemented on Windows so far.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod waits;
 // Only the Windows symbol code reads unwind data.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod unwind;
@@ -74,6 +77,11 @@ struct Args {
     #[arg(long)]
     heap: bool,
 
+    /// Also record where the threads of the --name or --pid process wait
+    /// (locks, sleeps, I/O) and which code woke them. With --seconds.
+    #[arg(long)]
+    waits: bool,
+
     /// Use the terminal screen instead of the window.
     #[arg(long)]
     tui: bool,
@@ -114,6 +122,9 @@ fn run(args: Args) -> Result<(), String> {
 
     if args.demo {
         let mut system = demo::DemoSystem::new(args.heap);
+        if args.waits {
+            system.start_waits(&[])?;
+        }
         return show(&mut system, &options, &args);
     }
     run_on_this_machine(&options, &args)
@@ -201,6 +212,9 @@ fn run_on_this_machine(options: &Options, args: &Args) -> Result<(), String> {
         .map(|folder| folder.display().to_string())
         .collect();
     let mut system = windows::WindowsSystem::start(&symbol_folders, &options.filter, args.heap)?;
+    if args.waits {
+        system.start_waits(&windows::find_filter_pids(&options.filter)?)?;
+    }
     show(&mut system, options, args)
 }
 

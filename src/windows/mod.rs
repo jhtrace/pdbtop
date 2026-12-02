@@ -6,18 +6,21 @@ mod heap;
 mod process;
 mod session;
 mod symbols;
+mod waits;
 
 use std::collections::HashMap;
 
 use crate::memory::HeapSnapshot;
 use crate::profile::{Filter, Location, Resolver, StackFrame, Tick};
 use crate::ui::{Memory, System};
+use crate::waits::WaitTick;
 
 pub use process::{is_elevated, open_own_console, restart_elevated, use_parent_console};
 
 pub struct WindowsSystem {
     cpu: cpu::CpuSession,
     heap: Option<heap::HeapSession>,
+    waits: Option<waits::WaitSession>,
     symbols: symbols::Symbols,
     names: HashMap<u32, String>,
 }
@@ -36,18 +39,24 @@ impl WindowsSystem {
         Ok(WindowsSystem {
             cpu,
             heap,
+            waits: None,
             symbols: symbols::Symbols::new(symbol_paths),
             names: HashMap::new(),
         })
     }
 }
 
+/// The processes picked by --pid or --name.
+pub fn find_filter_pids(filter: &Filter) -> Result<Vec<u32>, String> {
+    match (filter.pid, &filter.name) {
+        (Some(pid), _) => Ok(vec![pid]),
+        (None, Some(name)) => Ok(process::find_pids(name)),
+        (None, None) => Err("--heap and --waits need --name or --pid".to_string()),
+    }
+}
+
 fn heap_pids(filter: &Filter) -> Result<Vec<u32>, String> {
-    let pids = match (filter.pid, &filter.name) {
-        (Some(pid), _) => vec![pid],
-        (None, Some(name)) => process::find_pids(name),
-        (None, None) => return Err("--heap needs --name or --pid".to_string()),
-    };
+    let pids = find_filter_pids(filter)?;
     if pids.len() > heap::MAX_PIDS {
         return Err(format!(
             "--heap can watch at most {} processes and {} match; use --pid",
@@ -111,5 +120,19 @@ impl System for WindowsSystem {
 
     fn set_symbol_folders(&mut self, folders: &[String]) {
         self.symbols = symbols::Symbols::new(folders);
+    }
+
+    fn start_waits(&mut self, pids: &[u32]) -> Result<(), String> {
+        self.waits = None;
+        self.waits = Some(waits::WaitSession::start(pids)?);
+        Ok(())
+    }
+
+    fn stop_waits(&mut self) {
+        self.waits = None;
+    }
+
+    fn take_waits(&mut self) -> Option<WaitTick> {
+        Some(self.waits.as_ref()?.take_tick())
     }
 }

@@ -20,6 +20,7 @@ pub const TEXT_FAINT: Color32 = Color32::from_rgb(0x6e, 0x76, 0x81);
 pub const CPU: Color32 = Color32::from_rgb(0xe5, 0x8e, 0x3a);
 pub const MACHINE: Color32 = Color32::from_rgb(0x3b, 0x8e, 0xea);
 pub const HEAP: Color32 = Color32::from_rgb(0x4e, 0xc9, 0xb0);
+pub const WAIT: Color32 = Color32::from_rgb(0xc5, 0x86, 0xc0);
 pub const FUNCTION: Color32 = Color32::from_rgb(0xdc, 0xdc, 0xaa);
 pub const HOT_LINE: Color32 = Color32::from_rgb(0x4b, 0x35, 0x12);
 pub const WARNING: Color32 = Color32::from_rgb(0xcc, 0xa7, 0x00);
