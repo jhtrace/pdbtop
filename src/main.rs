@@ -11,6 +11,7 @@ mod folders;
 mod gui;
 mod memory;
 mod profile;
+mod saved;
 mod source;
 mod text;
 mod ui;
@@ -142,11 +143,19 @@ fn run(args: Args) -> Result<(), String> {
 /// Opens the window. The profiler itself starts on the window's worker
 /// thread, so a missing admin right shows up as a message in the window.
 fn run_window(args: &Args) -> Result<(), String> {
+    // Folders added in the window on an earlier run.
+    let saved = saved::load();
     let settings = gui::Settings {
         pid: args.pid,
         name: args.name.clone(),
-        symbol_folders: folder_args("--symbols", &args.symbol_paths)?,
-        source_folders: folder_args("--source", &args.source_folders)?,
+        symbol_folders: saved::merge(
+            folder_args("--symbols", &args.symbol_paths)?,
+            &saved.symbols,
+        ),
+        source_folders: saved::merge(
+            folder_args("--source", &args.source_folders)?,
+            &saved.sources,
+        ),
         source_maps: args.source_map.clone(),
         period: period(args),
         heap: args.heap,
