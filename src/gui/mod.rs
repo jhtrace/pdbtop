@@ -482,7 +482,13 @@ impl App {
                 self.charts(ui, model);
                 ui.add_space(10.0);
                 match model.view {
-                    View::Cpu => self.cpu_table(ui, model),
+                    View::Cpu => {
+                        if let Some(note) = &model.sampling_note {
+                            ui.label(RichText::new(note).color(WARNING));
+                            ui.add_space(6.0);
+                        }
+                        self.cpu_table(ui, model)
+                    }
                     View::Heap => self.heap_area(ui, model),
                     View::Waits => self.waits_area(ui, model),
                     View::Threads => self.threads_area(ui, model),

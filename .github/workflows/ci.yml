@@ -152,3 +152,28 @@ jobs:
           grep -q 'burn_cpu' report.txt
           grep -q 'busy.cpp' report.txt
           grep -q 'main' report.txt
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Build the busy test program
+        run: |
+          clang++ -std=c++17 -O2 -g -o tests/busy/busy tests/busy/busy.cpp
+          dsymutil tests/busy/busy
+
+      - name: Find the busy function with pdbtop
+        run: |
+          tests/busy/busy 30 &
+          sleep 1
+          sudo ./target/release/pdbtop --name busy --seconds 5 --top 10 | tee report.txt
+          kill %1 || true
+          grep -q 'burn_cpu' report.txt
+          grep -q 'busy.cpp' report.txt
+          grep -q 'main' report.txt
