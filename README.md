@@ -1,6 +1,6 @@
 # pdbtop
 
-`top` for the functions in your Windows programs.
+`top` for the functions in your programs.
 
 pdbtop samples every CPU about 1000 times a second and shows, live, which
 functions are using the CPU right now, with the source file and line from
@@ -8,10 +8,47 @@ your PDBs. No recording step, no trace files, nothing to open afterwards.
 
 It is one exe with nothing to install. Double-click it, pick your process
 on the left, and click a function to see the call stacks that led there
-and the hot line in your source. The Heap memory tab shows which code
-holds memory.
+and the hot line in your source.
 
-![pdbtop window](docs/window.png)
+![CPU view: the hottest functions, the call stacks that led there and the hot line](docs/window.png)
+
+<sub>All screenshots use `pdbtop --demo`, which shows made-up data.</sub>
+
+### Which code holds memory
+
+The Heap memory tab records every allocation with its call stack and
+keeps a running total of what each stack still holds. `std::vector` and
+`operator new` are stepped over, so the bytes are charged to your
+function.
+
+![Heap memory view](docs/heap.png)
+
+### Where threads wait, and who holds them up
+
+The Waits tab shows where threads stop (locks, condition variables,
+sleeps, file I/O) and which code woke them. For a lock, that is the code
+that was holding it.
+
+![Waits view: a lock in Cache::Lookup, released by Cache::Insert](docs/waits.png)
+
+### What each thread is doing
+
+The Threads tab draws the process as a small 3D map: a ball per thread,
+bigger for more CPU. While waits are recorded, each ball is coloured by
+what the thread does, and dots run from the thread that woke to the one
+it woke.
+
+![Thread map turning](docs/threads-map.gif)
+
+Click a ball to see what that thread is running or waiting on, who wakes
+it, and the source line.
+
+![Thread map with one thread picked](docs/threads.png)
+
+Heap and waits are recorded on Windows only. On Linux and macOS pdbtop
+shows the CPU view (see [Linux](#linux) and [macOS](#macos)). Sampling the
+CPU needs administrator rights on Windows, and root or a capability on
+Linux and macOS; `--demo` needs nothing.
 
 The same view works in a terminal, and as a text report for scripts:
 
@@ -38,6 +75,8 @@ pdbtop --demo               made-up data, to try it without admin rights
 pdbtop --tui --name myapp   the live view in the terminal instead
 pdbtop --tui --name myapp --heap    also show which call stacks hold heap memory
 pdbtop --name myapp --seconds 10    sample for 10 seconds, print a text report
+pdbtop --name myapp --seconds 60 --save run.pdbtop    record without a window, look later
+pdbtop --open run.pdbtop    open a saved recording
 ```
 
 pdbtop.exe is a window program, so a double click opens no console. The
