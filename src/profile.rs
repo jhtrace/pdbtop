@@ -4,6 +4,7 @@
 //! Windows side feeds a `Recorder` from the ETW callback and implements
 //! `Resolver` with DbgHelp.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
 use std::mem;
 
@@ -36,11 +37,13 @@ pub struct Tick {
 /// timestamp and thread. We hold the last stack back until we know the
 /// next event is not its continuation.
 #[derive(Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct Recorder {
     tick: Tick,
     pending: Option<StackWalk>,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 impl Recorder {
     pub fn add_sample(&mut self, sample: Sample) {
         self.tick.samples += 1;
@@ -50,11 +53,12 @@ impl Recorder {
     }
 
     pub fn add_stack(&mut self, stack: StackWalk) {
-        if let Some(pending) = &mut self.pending {
-            if pending.timestamp == stack.timestamp && pending.thread_id == stack.thread_id {
-                pending.frames.extend(stack.frames);
-                return;
-            }
+        if let Some(pending) = &mut self.pending
+            && pending.timestamp == stack.timestamp
+            && pending.thread_id == stack.thread_id
+        {
+            pending.frames.extend(stack.frames);
+            return;
         }
         self.flush_pending();
         self.pending = Some(stack);
@@ -153,10 +157,10 @@ pub struct Filter {
 
 impl Filter {
     fn matches(&self, pid: u32, resolver: &mut dyn Resolver) -> bool {
-        if let Some(wanted) = self.pid {
-            if pid != wanted {
-                return false;
-            }
+        if let Some(wanted) = self.pid
+            && pid != wanted
+        {
+            return false;
         }
         if let Some(wanted) = &self.name {
             let name = resolver.process_name(pid);
@@ -328,7 +332,13 @@ pub fn call_paths(
             .collect();
         let key = frames
             .iter()
-            .map(|f| (f.function.clone(), f.file.clone().unwrap_or_default(), f.line))
+            .map(|f| {
+                (
+                    f.function.clone(),
+                    f.file.clone().unwrap_or_default(),
+                    f.line,
+                )
+            })
             .collect();
         merged
             .entry(key)
@@ -337,7 +347,7 @@ pub fn call_paths(
     }
 
     let mut paths: Vec<CallPath> = merged.into_values().collect();
-    paths.sort_by(|a, b| b.samples.cmp(&a.samples));
+    paths.sort_by_key(|path| Reverse(path.samples));
     paths.truncate(limit);
     paths
 }
@@ -391,7 +401,8 @@ mod tests {
 
         let tick = recorder.take_tick();
         assert_eq!(
-            tick.stacks.get(&(7, vec![0xFFFF_F800_0000_1000, 0x1000, 0x3000])),
+            tick.stacks
+                .get(&(7, vec![0xFFFF_F800_0000_1000, 0x1000, 0x3000])),
             Some(&1)
         );
         assert_eq!(tick.stacks.get(&(7, vec![0x1000])), Some(&1));
@@ -452,10 +463,12 @@ mod tests {
         let window = sample_window();
         let report = build_report(&window, &Filter::default(), &mut FakeResolver);
 
-        assert!(report
-            .rows
-            .iter()
-            .any(|row| row.function == KERNEL_FUNCTION && row.pid == 7));
+        assert!(
+            report
+                .rows
+                .iter()
+                .any(|row| row.function == KERNEL_FUNCTION && row.pid == 7)
+        );
     }
 
     #[test]
@@ -487,9 +500,10 @@ mod tests {
     fn window_drops_old_ticks() {
         let mut window = Window::new(2);
         for _ in 0..3 {
-            let mut tick = Tick::default();
-            tick.samples = 1;
-            window.push(tick);
+            window.push(Tick {
+                samples: 1,
+                ..Tick::default()
+            });
         }
         assert_eq!(window.seconds(), 2);
     }

@@ -18,6 +18,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::symbols::from_wide;
+use crate::text::printable;
 use crate::ui::Memory;
 
 /// Closes a handle when it goes out of scope.
@@ -101,11 +102,13 @@ pub fn process_name(pid: u32) -> String {
         let handle = Handle(handle);
         let mut buffer = [0u16; 1024];
         let mut size = buffer.len() as u32;
-        if QueryFullProcessImageNameW(handle.0, PROCESS_NAME_WIN32, buffer.as_mut_ptr(), &mut size) == 0 {
+        if QueryFullProcessImageNameW(handle.0, PROCESS_NAME_WIN32, buffer.as_mut_ptr(), &mut size)
+            == 0
+        {
             return format!("pid {pid}");
         }
         let path = from_wide(&buffer[..size as usize]);
-        path.rsplit('\\').next().unwrap_or(&path).to_string()
+        printable(path.rsplit('\\').next().unwrap_or(&path))
     }
 }
 
@@ -124,7 +127,7 @@ pub fn memory(pid: u32) -> Option<Memory> {
             ptr::addr_of_mut!(counters).cast::<PROCESS_MEMORY_COUNTERS>(),
             counters.cb,
         );
-        (ok != 0).then(|| Memory {
+        (ok != 0).then_some(Memory {
             private_bytes: counters.PrivateUsage as u64,
             working_set: counters.WorkingSetSize as u64,
         })

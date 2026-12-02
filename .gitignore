@@ -1,1 +1,6 @@
 /target
+*.obj
+*.exe
+*.pdb
+*.ilk
+report.txt

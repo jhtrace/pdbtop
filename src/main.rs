@@ -1,7 +1,10 @@
 mod demo;
+// The event decoders are only called from the Windows ETW code.
+#[cfg_attr(not(windows), allow(dead_code))]
 mod events;
 mod profile;
 mod source;
+mod text;
 mod ui;
 #[cfg(windows)]
 mod windows;
@@ -102,5 +105,8 @@ fn run_on_this_machine(options: &Options, args: &Args) -> Result<(), String> {
 
 #[cfg(not(windows))]
 fn run_on_this_machine(_options: &Options, _args: &Args) -> Result<(), String> {
-    Err("pdbtop samples with ETW, so it only runs on Windows. Try --demo to see the screen.".to_string())
+    Err(
+        "pdbtop samples with ETW, so it only runs on Windows. Try --demo to see the screen."
+            .to_string(),
+    )
 }

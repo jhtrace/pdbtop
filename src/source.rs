@@ -2,6 +2,8 @@
 
 use std::fs;
 
+use crate::text::printable;
+
 /// Files bigger than this are not shown. Source files never get close;
 /// this only guards against a PDB pointing at something odd.
 const MAX_SOURCE_BYTES: u64 = 8 * 1024 * 1024;
@@ -70,7 +72,7 @@ pub fn read_around(path: &str, line: u32, context: u32) -> Result<Vec<SourceLine
         .filter(|(number, _)| *number >= first && *number <= last)
         .map(|(number, text)| SourceLine {
             number,
-            text: text.replace('\t', "    "),
+            text: printable(&text.replace('\t', "    ")),
         })
         .collect())
 }

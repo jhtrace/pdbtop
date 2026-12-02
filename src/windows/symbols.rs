@@ -18,10 +18,13 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     SymFromAddrW, SymGetLineFromAddrW64, SymGetModuleInfoW64, SymInitializeW, SymRefreshModuleList,
     SymSetOptions,
 };
-use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+};
 
 use super::etw::wide;
 use crate::profile::Location;
+use crate::text::printable;
 
 /// How often we re-read a process's module list when an address is not
 /// in any known module (a DLL was loaded after we first looked).
@@ -115,9 +118,9 @@ impl Symbols {
             None => (None, 0),
         };
         Location {
-            function,
-            module,
-            file,
+            function: printable(&function),
+            module: printable(&module),
+            file: file.map(|file| printable(&file)),
             line,
         }
     }
@@ -137,7 +140,10 @@ impl Symbols {
             if handle.is_null() {
                 None
             } else {
-                let path = self.search_path.as_ref().map_or(ptr::null(), |p| p.as_ptr());
+                let path = self
+                    .search_path
+                    .as_ref()
+                    .map_or(ptr::null(), |p| p.as_ptr());
                 if SymInitializeW(handle, path, TRUE) == 0 {
                     CloseHandle(handle);
                     None
