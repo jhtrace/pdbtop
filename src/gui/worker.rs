@@ -155,6 +155,7 @@ pub fn spawn(
             },
             settings,
             frame_for: None,
+            names: HashMap::new(),
         };
         worker.run(start, commands);
     })
@@ -167,6 +168,8 @@ struct Worker {
     source_map: SourceMap,
     /// The model being built; copied out on publish.
     state: Model,
+    /// Name of each process id seen, to notice when an id is reused.
+    names: HashMap<u32, String>,
     /// Which row and address `state.stack_frame` belongs to.
     frame_for: Option<(RowKey, u64)>,
     settings: Settings,
@@ -272,7 +275,11 @@ impl Worker {
                 self.window.set_period(period);
                 state.period = period;
             }
-            Command::Reset => self.window.reset(),
+            Command::Reset => {
+                // Samples taken before the click still sit in the recorder.
+                system.take_tick();
+                self.window.reset();
+            }
             Command::Pause(paused) => state.paused = paused,
         }
     }
@@ -312,6 +319,7 @@ impl Worker {
         self.state.busy_percent = report.busy_percent;
         self.state.seconds = report.seconds;
         self.state.cpu_rows = report.rows;
+        self.forget_reused_pids(system);
         self.state.processes = process_rows(&self.window, system);
         self.state.selected_name = self.state.selected.map(|pid| system.process_name(pid));
         self.state.private_bytes = self
@@ -381,6 +389,18 @@ impl Worker {
         }
         self.state.source = hot.map(|(file, line)| self.read_source(file, line));
         self.publish();
+    }
+
+    /// A process id that now belongs to a program with another name was
+    /// reused; the old program's samples must not count for the new one.
+    /// Samples of programs that simply exited are kept, to look at later.
+    fn forget_reused_pids(&mut self, system: &mut dyn System) {
+        for (pid, name) in system.processes() {
+            match self.names.insert(pid, name.clone()) {
+                Some(old) if old != name => self.window.forget(pid),
+                _ => {}
+            }
+        }
     }
 
     /// Looked up once per selected row; the PDB does not change while

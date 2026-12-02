@@ -135,6 +135,13 @@ impl Window {
         self.period = period;
     }
 
+    /// Forgets the samples of one process.
+    pub fn forget(&mut self, pid: u32) {
+        for tick in std::iter::once(&mut self.total).chain(self.recent.iter_mut()) {
+            tick.stacks.retain(|(stack_pid, _), _| *stack_pid != pid);
+        }
+    }
+
     /// Forgets everything; counting starts again from now.
     pub fn reset(&mut self) {
         *self = Window::new(self.period);
