@@ -577,6 +577,7 @@ impl Worker {
                 state.recorded = false;
                 // Samples taken before the click still sit in the recorder.
                 system.take_tick();
+                system.restart_tape();
                 self.window.reset();
                 self.wait_window.reset();
                 // The wait recorder holds a few seconds of events back to

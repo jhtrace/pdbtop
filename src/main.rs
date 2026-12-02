@@ -33,7 +33,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
-use profile::{Filter, Period};
+use profile::{Filter, HISTORY_SECONDS, Period};
 use source::SourceMap;
 use ui::{Options, System};
 
@@ -132,6 +132,11 @@ fn run(args: Args) -> Result<(), String> {
             "--save records without a window, so it needs --seconds. In the window, use Save."
                 .to_string(),
         );
+    }
+    if args.save.is_some() && args.seconds.is_some_and(|s| s > HISTORY_SECONDS as u64) {
+        return Err(format!(
+            "--save keeps at most {HISTORY_SECONDS} seconds. Use --seconds {HISTORY_SECONDS} or less."
+        ));
     }
     if args.seconds.is_none() && !args.tui {
         return run_window(&args);

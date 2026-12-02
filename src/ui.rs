@@ -87,6 +87,8 @@ pub trait System: Resolver {
     }
     /// While paused the screen stays frozen, so nothing is kept for saving.
     fn set_paused(&mut self, _paused: bool) {}
+    /// After Reset, what is saved starts again from now.
+    fn restart_tape(&mut self) {}
 }
 
 pub struct Options {
