@@ -9,6 +9,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use crate::events::{HeapEvent, StackWalk};
+use crate::own::{is_system_module, is_user_code};
 use crate::profile::{CallPath, Filter, Location, Resolver, is_kernel};
 
 /// Allocations waiting for their stack event. Stacks normally follow
@@ -307,31 +308,45 @@ pub struct HeapRow {
     pub allocations: u64,
 }
 
-/// The first frame that is not allocator code: the code that asked for
-/// the memory. Falls back to the innermost user frame.
+/// The code that asked for the memory: the first frame of the program's
+/// own code (see `own`) that is not allocator code, else the first frame
+/// outside allocators and system libraries, else the first outside
+/// allocators, else the innermost user frame.
 fn blame(pid: u32, frames: &[u64], resolver: &mut dyn Resolver) -> (usize, Location) {
-    let mut fallback = None;
+    let mut outside_system = None;
+    let mut outside_allocator = None;
+    let mut first = None;
     for (index, address) in frames.iter().enumerate() {
         if is_kernel(*address) {
             continue;
         }
         let location = resolver.locate(pid, *address);
-        if !is_allocator(&location) {
+        if is_allocator(&location) {
+            first.get_or_insert((index, location));
+            continue;
+        }
+        if is_user_code(&location) {
             return (index, location);
         }
-        fallback.get_or_insert((index, location));
+        if outside_system.is_none() && !is_system_module(&location.module) {
+            outside_system = Some((index, location.clone()));
+        }
+        outside_allocator.get_or_insert((index, location));
     }
-    fallback.unwrap_or_else(|| {
-        (
-            0,
-            Location {
-                function: "[no stack]".to_string(),
-                module: "?".to_string(),
-                file: None,
-                line: 0,
-            },
-        )
-    })
+    outside_system
+        .or(outside_allocator)
+        .or(first)
+        .unwrap_or_else(|| {
+            (
+                0,
+                Location {
+                    function: "[no stack]".to_string(),
+                    module: "?".to_string(),
+                    file: None,
+                    line: 0,
+                },
+            )
+        })
 }
 
 pub fn build_heap_report(
@@ -424,7 +439,11 @@ pub fn heap_call_paths(
             .collect();
         merged
             .entry(key)
-            .or_insert(CallPath { samples: 0, frames })
+            .or_insert(CallPath {
+                samples: 0,
+                frames,
+                inside: Vec::new(),
+            })
             .samples += stack.live_bytes;
     }
 

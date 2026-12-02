@@ -13,6 +13,7 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
 
+use crate::own::{own_frame, own_index, system_frames};
 use crate::profile::{CallPath, Filter, HISTORY_SECONDS, Location, Period, Resolver, is_kernel};
 
 /// Events reach us out of order across CPUs, so they are held this long
@@ -538,55 +539,6 @@ pub struct WaitRow {
     pub stats: WaitStats,
 }
 
-/// Libraries that do the waiting on behalf of the program. A wait is
-/// blamed on the first frame outside them, which is the code that asked.
-const SYSTEM_MODULES: &[&str] = &[
-    "ntdll.dll",
-    "wow64.dll",
-    "wow64cpu.dll",
-    "wow64win.dll",
-    "kernelbase.dll",
-    "kernel32.dll",
-    "ucrtbase.dll",
-    "ucrtbased.dll",
-    "win32u.dll",
-    "user32.dll",
-    "combase.dll",
-    "rpcrt4.dll",
-    "ws2_32.dll",
-    "mswsock.dll",
-    "libc.so.6",
-    "libpthread.so.0",
-];
-
-fn is_system_module(module: &str) -> bool {
-    let module = module.to_ascii_lowercase();
-    SYSTEM_MODULES.contains(&module.as_str())
-        || module.starts_with("msvcp")
-        || module.starts_with("vcruntime")
-        || module.starts_with("libstdc++")
-}
-
-/// Source folders of the C and C++ runtimes. Their code is often linked
-/// into the program itself, with line numbers, but it is not the user's.
-const LIBRARY_SOURCES: &[&str] = &[
-    "\\vctools\\",
-    "\\crts\\",
-    "\\microsoft visual studio\\",
-    "\\windows kits\\",
-    "/usr/include/",
-    "/include/c++/",
-];
-
-/// Code the user wrote: it has a source line outside the runtimes.
-fn is_user_code(location: &Location) -> bool {
-    let Some(file) = &location.file else {
-        return false;
-    };
-    let file = file.to_ascii_lowercase();
-    !is_system_module(&location.module) && !LIBRARY_SOURCES.iter().any(|dir| file.contains(dir))
-}
-
 /// Where a wait or a wake-up is blamed: the first frame of the user's own
 /// code, else the first frame outside system libraries, else the first
 /// user frame. Returns the frame's address, its location, and the
@@ -596,15 +548,9 @@ pub fn blame(
     frames: &[u64],
     resolver: &mut dyn Resolver,
 ) -> Option<(u64, Location, Vec<Location>)> {
-    let user: Vec<u64> = frames.iter().copied().filter(|a| !is_kernel(*a)).collect();
-    let locations: Vec<Location> = user.iter().map(|a| resolver.locate(pid, *a)).collect();
-    let index = locations
-        .iter()
-        .position(is_user_code)
-        .or_else(|| locations.iter().position(|l| !is_system_module(&l.module)))
-        .or((!locations.is_empty()).then_some(0))?;
-    let inner = locations[..index].to_vec();
-    Some((user[index], locations[index].clone(), inner))
+    let index = own_frame(pid, frames, resolver)?;
+    let inner = system_frames(pid, &frames[..index], resolver);
+    Some((frames[index], resolver.locate(pid, frames[index]), inner))
 }
 
 /// Names a wait from the system functions it went through. The frames
@@ -748,6 +694,8 @@ pub struct WaitPath {
     /// Empty for waits that nothing woke up (they timed out), and for
     /// wake-ups that came from the kernel alone.
     pub frames: Vec<Location>,
+    /// The Windows functions the first frame was inside, innermost first.
+    pub inside: Vec<Location>,
 }
 
 /// The stacks that waited in `row`'s function, or (with `wakers`) the
@@ -787,7 +735,9 @@ pub fn wait_paths(
 
     let mut merged: HashMap<(u32, Vec<(String, u32)>), WaitPath> = HashMap::new();
     for ((pid, addresses), stats) in by_stack {
-        let frames: Vec<Location> = addresses.iter().map(|a| resolver.locate(pid, *a)).collect();
+        let mut frames: Vec<Location> =
+            addresses.iter().map(|a| resolver.locate(pid, *a)).collect();
+        let inside: Vec<Location> = frames.drain(..own_index(&frames).unwrap_or(0)).collect();
         let key = frames
             .iter()
             .map(|f| (f.function.clone(), f.line))
@@ -798,6 +748,7 @@ pub fn wait_paths(
                 stats: WaitStats::default(),
                 pid,
                 frames,
+                inside,
             })
             .stats
             .merge(&stats);
@@ -813,6 +764,7 @@ impl From<WaitPath> for CallPath {
         CallPath {
             samples: path.stats.total,
             frames: path.frames,
+            inside: path.inside,
         }
     }
 }
@@ -954,7 +906,10 @@ mod tests {
 
         let wakers = wait_paths(&window, &rows[0], true, &mut FakeResolver, 5);
         assert_eq!(wakers.len(), 1);
-        assert_eq!(wakers[0].frames[1].function, "release_here");
+        // The program's code comes first; the lock release it called is
+        // kept apart.
+        assert_eq!(wakers[0].frames[0].function, "release_here");
+        assert_eq!(wakers[0].inside[0].module, "ntdll.dll");
     }
 
     #[test]

@@ -11,6 +11,7 @@ use ratatui::widgets::{Block, Paragraph, Row as TableRow, Table, TableState};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::memory::{HeapRow, HeapSnapshot, build_heap_report, heap_call_paths};
+use crate::own::inside_text;
 use crate::profile::{
     CallPath, Filter, KERNEL_FUNCTION, Location, Period, Report, Resolver, Row, Tick, Window,
     build_report, call_paths,
@@ -181,6 +182,9 @@ fn print_wait_report(waits: &WaitWindow, system: &mut dyn System, options: &Opti
             duration_text(path.stats.total),
             path.stats.count
         );
+        if let Some(inside) = inside_text(&path.inside) {
+            println!("    {inside}");
+        }
         for frame in &path.frames {
             println!(
                 "    {:<50} {}",
@@ -317,6 +321,9 @@ fn print_paths(paths: &[CallPath], amount: impl Fn(u64) -> String) {
     for (index, path) in paths.iter().enumerate() {
         println!();
         println!("  call path {} ({})", index + 1, amount(path.samples));
+        if let Some(inside) = inside_text(&path.inside) {
+            println!("    {inside}");
+        }
         for frame in &path.frames {
             println!(
                 "    {:<50} {}",
@@ -544,7 +551,11 @@ fn build_detail(
                 .into_iter()
                 .map(|path| {
                     let share = path.samples as f64 * 100.0 / total;
-                    (format!("{share:.0}% of this function"), path.frames)
+                    let label = match inside_text(&path.inside) {
+                        Some(inside) => format!("{share:.0}% of this function, {inside}"),
+                        None => format!("{share:.0}% of this function"),
+                    };
+                    (label, path.frames)
                 })
                 .collect();
             (title, paths, row.file.clone(), row.line)

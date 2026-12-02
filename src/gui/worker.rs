@@ -15,6 +15,7 @@ use eframe::egui;
 
 use crate::folders;
 use crate::memory::{HeapRow, build_heap_report, heap_call_paths};
+use crate::own::inside_text;
 use crate::profile::{
     CallPath, Filter, HISTORY_SECONDS, Location, Period, Row, StackFrame, Window, build_report,
     call_paths,
@@ -143,6 +144,8 @@ pub struct WakeLink {
 pub struct PathView {
     pub amount: String,
     pub frames: Vec<Location>,
+    /// The Windows function the first frame had called, if any.
+    pub inside: Option<String>,
 }
 
 #[derive(Clone)]
@@ -793,6 +796,7 @@ impl Worker {
                                     stats.count
                                 ),
                                 frames: other.and_then(|r| r.start.clone()).into_iter().collect(),
+                                inside: None,
                             }
                         };
                         let links = &self.state.wake_links;
@@ -999,6 +1003,7 @@ fn wait_path_view(path: WaitPath, who: Option<String>) -> PathView {
             Some(who) => format!("{who} · {amount}"),
             None => amount,
         },
+        inside: inside_text(&path.inside),
         frames: path.frames,
     }
 }
@@ -1006,6 +1011,7 @@ fn wait_path_view(path: WaitPath, who: Option<String>) -> PathView {
 fn path_view(path: CallPath, amount: impl Fn(u64) -> String) -> PathView {
     PathView {
         amount: amount(path.samples),
+        inside: inside_text(&path.inside),
         frames: path.frames,
     }
 }

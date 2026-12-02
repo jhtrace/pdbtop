@@ -11,6 +11,7 @@ mod events;
 mod folders;
 mod gui;
 mod memory;
+mod own;
 mod profile;
 mod saved;
 mod source;
