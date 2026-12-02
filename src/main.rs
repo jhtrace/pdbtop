@@ -2,7 +2,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod demo;
-// The event decoders are only called from the Windows ETW code.
+// The ETW decoders are Windows only; Linux shares the event types.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod events;
 // PDB folder search is only used on Windows.
@@ -18,6 +18,8 @@ mod ui;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod waits;
 // Only the Windows symbol code reads unwind data.
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod unwind;
 #[cfg(windows)]
@@ -94,6 +96,13 @@ struct Args {
 fn main() -> ExitCode {
     #[cfg(windows)]
     windows::use_parent_console();
+    // Quit quietly when the reader of a piped report goes away (`| head`)
+    // instead of panicking on the failed write.
+    #[cfg(target_os = "linux")]
+    // SAFETY: setting a signal back to its default action at startup.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let args = Args::parse();
     match run(args) {
         Ok(()) => ExitCode::SUCCESS,
@@ -164,12 +173,14 @@ fn start_profiler(symbol_folders: &[String]) -> Result<Box<dyn System>, String> 
     Ok(Box::new(system))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn start_profiler(symbol_folders: &[String]) -> Result<Box<dyn System>, String> {
+    Ok(Box::new(linux::LinuxSystem::start(symbol_folders)?))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn start_profiler(_symbol_folders: &[String]) -> Result<Box<dyn System>, String> {
-    Err(
-        "pdbtop samples with ETW, so it only runs on Windows. Try --demo to see the window."
-            .to_string(),
-    )
+    Err("pdbtop does not support this system yet. Try --demo to see the window.".to_string())
 }
 
 fn period(args: &Args) -> Period {
@@ -218,10 +229,20 @@ fn run_on_this_machine(options: &Options, args: &Args) -> Result<(), String> {
     show(&mut system, options, args)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn run_on_this_machine(options: &Options, args: &Args) -> Result<(), String> {
+    if args.heap {
+        return Err("--heap is not available on Linux yet.".to_string());
+    }
+    let symbol_folders: Vec<String> = folder_args("--symbols", &args.symbol_paths)?
+        .iter()
+        .map(|folder| folder.display().to_string())
+        .collect();
+    let mut system = linux::LinuxSystem::start(&symbol_folders)?;
+    show(&mut system, options, args)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn run_on_this_machine(_options: &Options, _args: &Args) -> Result<(), String> {
-    Err(
-        "pdbtop samples with ETW, so it only runs on Windows. Try --demo to see the screen."
-            .to_string(),
-    )
+    Err("pdbtop does not support this system yet. Try --demo to see the screen.".to_string())
 }

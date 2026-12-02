@@ -131,3 +131,19 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Build the busy test program
+        run: g++ -O2 -g -pthread -o tests/busy/busy tests/busy/busy.cpp
+
+      - name: Find the busy function with pdbtop
+        run: |
+          tests/busy/busy 30 &
+          sleep 1
+          sudo ./target/release/pdbtop --name busy --seconds 5 --top 10 | tee report.txt
+          kill %1 || true
+          grep -q 'burn_cpu' report.txt
+          grep -q 'busy.cpp' report.txt
+          grep -q 'main' report.txt
