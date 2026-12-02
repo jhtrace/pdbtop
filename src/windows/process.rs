@@ -16,8 +16,9 @@ use windows_sys::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetCurrentProcess, GetProcessInformation, IsWow64Process, OpenProcess, OpenProcessToken,
+    PROCESS_NAME_WIN32, PROCESS_PROTECTION_LEVEL_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROTECTION_LEVEL_NONE, ProcessProtectionLevelInfo, QueryFullProcessImageNameW,
 };
 
 use super::symbols::from_wide;
@@ -113,6 +114,43 @@ pub fn process_name(pid: u32) -> String {
         }
         let path = from_wide(&buffer[..size as usize]);
         printable(path.rsplit('\\').next().unwrap_or(&path))
+    }
+}
+
+/// Whether a 64-bit Windows runs the process as a 32-bit program.
+pub fn is_32_bit(pid: u32) -> bool {
+    // SAFETY: plain Win32 calls; the handle is closed by `Handle`.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let handle = Handle(handle);
+        let mut wow64 = 0;
+        IsWow64Process(handle.0, &mut wow64) != 0 && wow64 != 0
+    }
+}
+
+/// Whether Windows runs the process protected (PPL), as anti-malware
+/// services often are. Tracing inside such a process is restricted.
+pub fn is_protected(pid: u32) -> bool {
+    // SAFETY: plain Win32 calls; the struct size is passed in.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let handle = Handle(handle);
+        let mut info = PROCESS_PROTECTION_LEVEL_INFORMATION {
+            ProtectionLevel: PROTECTION_LEVEL_NONE,
+        };
+        let ok = GetProcessInformation(
+            handle.0,
+            ProcessProtectionLevelInfo,
+            ptr::addr_of_mut!(info).cast(),
+            mem::size_of::<PROCESS_PROTECTION_LEVEL_INFORMATION>() as u32,
+        );
+        ok != 0 && info.ProtectionLevel != PROTECTION_LEVEL_NONE
     }
 }
 

@@ -518,6 +518,9 @@ pub struct WaitRow {
 /// blamed on the first frame outside them, which is the code that asked.
 const SYSTEM_MODULES: &[&str] = &[
     "ntdll.dll",
+    "wow64.dll",
+    "wow64cpu.dll",
+    "wow64win.dll",
     "kernelbase.dll",
     "kernel32.dll",
     "ucrtbase.dll",
