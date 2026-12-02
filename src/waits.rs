@@ -405,8 +405,28 @@ fn is_system_module(module: &str) -> bool {
         || module.starts_with("libstdc++")
 }
 
-/// Where a wait or a wake-up is blamed: the first frame with a source
-/// line, else the first frame outside system libraries, else the first
+/// Source folders of the C and C++ runtimes. Their code is often linked
+/// into the program itself, with line numbers, but it is not the user's.
+const LIBRARY_SOURCES: &[&str] = &[
+    "\\vctools\\",
+    "\\crts\\",
+    "\\microsoft visual studio\\",
+    "\\windows kits\\",
+    "/usr/include/",
+    "/include/c++/",
+];
+
+/// Code the user wrote: it has a source line outside the runtimes.
+fn is_user_code(location: &Location) -> bool {
+    let Some(file) = &location.file else {
+        return false;
+    };
+    let file = file.to_ascii_lowercase();
+    !is_system_module(&location.module) && !LIBRARY_SOURCES.iter().any(|dir| file.contains(dir))
+}
+
+/// Where a wait or a wake-up is blamed: the first frame of the user's own
+/// code, else the first frame outside system libraries, else the first
 /// user frame. Returns the frame's address, its location, and the
 /// locations of the frames inside it (which tell what kind of wait it is).
 fn blame(
@@ -418,14 +438,17 @@ fn blame(
     let locations: Vec<Location> = user.iter().map(|a| resolver.locate(pid, *a)).collect();
     let index = locations
         .iter()
-        .position(|l| l.file.is_some())
+        .position(is_user_code)
         .or_else(|| locations.iter().position(|l| !is_system_module(&l.module)))
         .or((!locations.is_empty()).then_some(0))?;
     let inner = locations[..index].to_vec();
     Some((user[index], locations[index].clone(), inner))
 }
 
-/// Names a wait from the system functions it went through.
+/// Names a wait from the system functions it went through. The frames
+/// next to the user's code come first: they are public functions with
+/// exact names, while deeper ones may only be named after the nearest
+/// export when there is no PDB for the system DLL.
 fn wait_kind(inner: &[Location]) -> &'static str {
     const KINDS: &[(&str, &str)] = &[
         ("CriticalSection", "lock"),
@@ -453,7 +476,7 @@ fn wait_kind(inner: &[Location]) -> &'static str {
         ("WaitOnAddress", "wait on address"),
         ("join", "thread join"),
     ];
-    for location in inner {
+    for location in inner.iter().rev() {
         for (pattern, kind) in KINDS {
             if location.function.contains(pattern) {
                 return kind;
@@ -641,12 +664,20 @@ mod tests {
             let (function, module, line) = match address {
                 0x1000..0x2000 => ("wait_here", "app.exe", 10),
                 0x2000..0x3000 => ("release_here", "app.exe", 20),
+                // The C++ runtime, linked into the program.
+                0x3000..0x4000 => ("_Mtx_lock", "app.exe", 165),
                 _ => ("RtlAcquireSRWLockExclusive", "ntdll.dll", 0),
             };
             Location {
                 function: function.to_string(),
                 module: module.to_string(),
-                file: (line > 0).then(|| "app.cpp".to_string()),
+                file: match line {
+                    0 => None,
+                    165 => {
+                        Some(r"D:\a\_work\1\s\src\vctools\crt\github\stl\src\mutex.cpp".to_string())
+                    }
+                    _ => Some("app.cpp".to_string()),
+                },
                 line,
             }
         }
@@ -667,7 +698,7 @@ mod tests {
         tracker.stack(start + 4_000_000, 100, 8, &[KERNEL]);
         tracker.stack(start + 4_000_000, 100, 8, &[0x9000, 0x2020]);
         tracker.switched(start + 5_000_000, 0, 7, false);
-        tracker.stack(start + 5_000_000, 100, 7, &[KERNEL, 0x9000, 0x1010]);
+        tracker.stack(start + 5_000_000, 100, 7, &[KERNEL, 0x9000, 0x3010, 0x1010]);
     }
 
     /// The tracker learns a thread is watched from its first stack.
@@ -688,7 +719,7 @@ mod tests {
 
         let key = WaitKey {
             pid: 100,
-            frames: vec![KERNEL, 0x9000, 0x1010],
+            frames: vec![KERNEL, 0x9000, 0x3010, 0x1010],
             waker: Some((100, vec![KERNEL, 0x9000, 0x2020])),
         };
         assert_eq!(

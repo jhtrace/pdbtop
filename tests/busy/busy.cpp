@@ -56,8 +56,13 @@ static std::mutex g_lock;
 
 __declspec(noinline) void hold_lock()
 {
-    std::lock_guard<std::mutex> guard(g_lock);
-    g_sink = burn_cpu(3000000);
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        g_sink = burn_cpu(3000000);
+    }
+    // Keeps the unlock from becoming a tail call, which would drop this
+    // function from the stack of the code that releases the lock.
+    g_sink = g_sink + 1;
 }
 
 __declspec(noinline) void wait_for_lock()
