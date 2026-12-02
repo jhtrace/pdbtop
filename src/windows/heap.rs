@@ -106,11 +106,55 @@ impl HeapSession {
     }
 }
 
+// PROBE: temporary diagnostics, removed before merge.
+static PROBE: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+static PROBE_COUNTS: LazyLock<Mutex<std::collections::HashMap<String, u64>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+impl Drop for HeapSession {
+    fn drop(&mut self) {
+        eprintln!("PROBE counts: {:?}", PROBE_COUNTS.lock().unwrap());
+        for line in PROBE.lock().unwrap().iter() {
+            eprintln!("PROBE {line}");
+        }
+    }
+}
+
 unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     // SAFETY: called by ETW with its own record.
     let Some(event) = (unsafe { raw_event(record) }) else {
         return;
     };
+    {
+        let key = format!("{:08x}/{}", event.provider.data1, event.opcode);
+        *PROBE_COUNTS.lock().unwrap().entry(key).or_default() += 1;
+        let mut probe = PROBE.lock().unwrap();
+        if probe.len() < 40 {
+            let ext = unsafe { (*record).ExtendedDataCount };
+            let mut line = format!(
+                "guid={:08x} op={} pid={} tid={} ts={} len={} ext={}",
+                event.provider.data1,
+                event.opcode,
+                event.process_id,
+                event.thread_id,
+                event.timestamp,
+                event.data.len(),
+                ext
+            );
+            if same_guid(&event.provider, &STACK_WALK_GUID)
+                && let Some(stack) = parse_stack_walk(event.data, event.pointer_size)
+            {
+                line.push_str(&format!(
+                    " stack ts={} pid={} tid={} frames={}",
+                    stack.timestamp,
+                    stack.process_id,
+                    stack.thread_id,
+                    stack.frames.len()
+                ));
+            }
+            probe.push(line);
+        }
+    }
     if same_guid(&event.provider, &HEAP_GUID) {
         if let Some(heap_event) = parse_heap_event(event.opcode, event.data, event.pointer_size) {
             lock_recorder().add_event(

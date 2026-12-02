@@ -51,7 +51,7 @@ jobs:
         run: |
           $busy = Start-Process -FilePath tests\busy\busy.exe -ArgumentList 30, memory -PassThru
           Start-Sleep -Seconds 2
-          .\target\release\pdbtop.exe --name busy --heap --seconds 6 --top 5 | Tee-Object -FilePath heap.txt
+          .\target\release\pdbtop.exe --name busy --heap --seconds 6 --top 5 2>&1 | Tee-Object -FilePath heap.txt
           Stop-Process -Id $busy.Id -ErrorAction SilentlyContinue
 
           $lines = Get-Content heap.txt
