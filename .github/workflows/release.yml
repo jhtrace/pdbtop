@@ -1,8 +1,10 @@
 name: Release
 
+# Publish a release on GitHub (Releases > Draft a new release) and this
+# workflow builds pdbtop.exe and attaches it.
 on:
-  push:
-    tags: ["v*"]
+  release:
+    types: [published]
 
 permissions:
   contents: write
@@ -20,12 +22,13 @@ jobs:
         shell: pwsh
         run: |
           Copy-Item target\release\pdbtop.exe .
-          Compress-Archive -Path pdbtop.exe, README.md, LICENSE -DestinationPath "pdbtop-$env:GITHUB_REF_NAME-x86_64-windows.zip"
+          Compress-Archive -Path pdbtop.exe, README.md, LICENSE -DestinationPath "pdbtop-$env:TAG-x86_64-windows.zip"
+        env:
+          TAG: ${{ github.event.release.tag_name }}
 
-      - name: Publish
+      - name: Upload
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create $env:GITHUB_REF_NAME --title $env:GITHUB_REF_NAME --generate-notes
-          gh release upload $env:GITHUB_REF_NAME "pdbtop-$env:GITHUB_REF_NAME-x86_64-windows.zip"
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload $env:TAG "pdbtop-$env:TAG-x86_64-windows.zip" --clobber
