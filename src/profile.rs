@@ -341,7 +341,7 @@ pub trait Resolver {
 }
 
 /// Which processes to show. Empty means all of them.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Filter {
     pub pid: Option<u32>,
     pub name: Option<String>,

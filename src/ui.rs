@@ -62,6 +62,13 @@ pub trait System: Resolver {
     fn take_waits(&mut self) -> Option<WaitTick> {
         None
     }
+    /// Tells a system that samples only some processes which one is
+    /// picked now. Systems that sample everything ignore it.
+    fn watch(&mut self, _pid: Option<u32>) {}
+    /// Why the picked process may show no samples, if the system knows.
+    fn sampling_note(&mut self) -> Option<String> {
+        None
+    }
 }
 
 pub struct Options {
@@ -93,6 +100,9 @@ pub fn print_report(system: &mut dyn System, options: &Options, seconds: u64, to
         take_waits(system, &mut waits);
     }
 
+    if let Some(note) = system.sampling_note() {
+        eprintln!("{note}");
+    }
     print_cpu_report(&window, system, options, top);
     if let Some(snapshot) = system.heap_snapshot() {
         println!();

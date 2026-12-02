@@ -175,6 +175,8 @@ pub struct Model {
     /// The process whose waits are being recorded.
     pub wait_pid: Option<u32>,
     pub wait_error: Option<String>,
+    /// Why the picked process may show no samples.
+    pub sampling_note: Option<String>,
     /// For the selected wait: the code that woke it, most waiting first.
     pub wakers: Vec<PathView>,
 
@@ -314,6 +316,7 @@ impl Worker {
                 .map(|(pid, _)| pid)
         });
         self.state.selected = pid;
+        system.watch(pid);
         if self.settings.heap && pid.is_some() {
             self.apply(Command::TrackHeap(true), system);
         }
@@ -324,6 +327,7 @@ impl Worker {
         self.apply_to_state(command, system);
         // The threads of the newly picked process, not the last one's.
         if new_process {
+            system.watch(self.state.selected);
             self.alive.clear();
             if let Some(pid) = self.state.selected {
                 self.update_threads(pid, system);
@@ -486,6 +490,7 @@ impl Worker {
         self.state.seconds = report.seconds;
         self.state.history_end = self.window.next_second();
         self.state.cpu_rows = report.rows;
+        self.state.sampling_note = system.sampling_note();
         self.forget_reused_pids(system);
         self.state.processes = process_rows(&self.window, system);
         self.state.selected_name = self.state.selected.map(|pid| system.process_name(pid));
