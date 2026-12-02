@@ -2,10 +2,10 @@
 //! the middle, call stacks and source code below.
 
 mod map;
+mod setup;
 mod theme;
 mod worker;
 
-use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -14,7 +14,6 @@ use eframe::egui::{
     self, Align, Align2, Color32, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui, vec2,
 };
 
-use crate::folders;
 use crate::profile::{HISTORY_SECONDS, Location, Period};
 use crate::waits::duration_text;
 use theme::*;
@@ -70,6 +69,8 @@ struct App {
     /// The Threads view shows the table instead of the 3D map.
     thread_table: bool,
     thread_map: map::ThreadMap,
+    /// The symbols and sources page is open instead of the table.
+    show_setup: bool,
 }
 
 impl App {
@@ -90,6 +91,7 @@ impl App {
             drag_from: None,
             thread_table: true,
             thread_map: map::ThreadMap::default(),
+            show_setup: false,
         }
     }
 
@@ -149,6 +151,17 @@ impl eframe::App for App {
             return;
         }
 
+        if self.show_setup {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(EDITOR)
+                        .inner_margin(egui::Margin::symmetric(24, 18)),
+                )
+                .show(ui, |ui| self.setup_page(ui, &model));
+            return;
+        }
+
         egui::Panel::bottom("details")
             .resizable(true)
             .default_size(330.0)
@@ -182,7 +195,7 @@ impl Drop for App {
 // ---------------------------------------------------------------------------
 
 impl App {
-    fn activity_bar(&self, ui: &mut Ui, model: &Model) {
+    fn activity_bar(&mut self, ui: &mut Ui, model: &Model) {
         ui.add_space(6.0);
         for (view, tip) in [
             (View::Cpu, "CPU"),
@@ -191,7 +204,7 @@ impl App {
             (View::Threads, "Threads"),
         ] {
             let (rect, response) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::click());
-            let active = model.view == view;
+            let active = model.view == view && !self.show_setup;
             let color = if active || response.hovered() {
                 TEXT_BRIGHT
             } else {
@@ -211,15 +224,36 @@ impl App {
                 View::Threads => paint_threads_icon(ui, rect.center(), color),
             }
             if response.on_hover_text(tip).clicked() {
+                self.show_setup = false;
                 self.send(Command::SetView(view));
             }
+        }
+
+        // Symbols and sources, apart from the views.
+        ui.add_space(12.0);
+        let (rect, response) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::click());
+        let color = if self.show_setup || response.hovered() {
+            TEXT_BRIGHT
+        } else {
+            TEXT_FAINT
+        };
+        if self.show_setup {
+            ui.painter().rect_filled(
+                Rect::from_min_size(rect.min, vec2(2.0, rect.height())),
+                0.0,
+                ACCENT,
+            );
+        }
+        paint_folders_icon(ui, rect.center(), color);
+        if response
+            .on_hover_text("Symbols and sources: PDB and source folders")
+            .clicked()
+        {
+            self.show_setup = !self.show_setup;
         }
     }
 
     fn side_bar(&mut self, ui: &mut Ui, model: &Model) {
-        let folders_height = 300.0;
-        let list_height = (ui.available_height() - folders_height).max(120.0);
-
         section_title(ui, "PROCESSES");
         ui.horizontal(|ui| {
             ui.add_space(10.0);
@@ -230,6 +264,8 @@ impl App {
             );
         });
         ui.add_space(4.0);
+        // Leaves room for the symbols summary at the bottom.
+        let list_height = (ui.available_height() - 96.0).max(120.0);
 
         egui::ScrollArea::vertical()
             .id_salt("processes")
@@ -260,157 +296,8 @@ impl App {
                 }
             });
 
-        ui.add_space(8.0);
-        ui.painter().hline(
-            ui.max_rect().x_range(),
-            ui.cursor().top(),
-            Stroke::new(1.0, BORDER),
-        );
-        ui.add_space(6.0);
-
-        egui::ScrollArea::vertical()
-            .id_salt("folders")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let symbols = folder_section(
-                    ui,
-                    "PDB FOLDERS",
-                    "Searched with subfolders",
-                    &model.symbol_folders,
-                    &mut self.symbol_input,
-                );
-                let sources = folder_section(
-                    ui,
-                    "SOURCE FOLDERS",
-                    "Files are matched by name; build paths don't matter",
-                    &model.source_folders,
-                    &mut self.source_input,
-                );
-                if let Some(error) = &self.folder_error {
-                    ui.horizontal(|ui| {
-                        ui.add_space(12.0);
-                        ui.label(RichText::new(error).color(WARNING).small());
-                    });
-                }
-                self.apply_folder_change(
-                    symbols,
-                    model.symbol_folders.clone(),
-                    "PDB",
-                    Command::SetSymbolFolders,
-                );
-                self.apply_folder_change(
-                    sources,
-                    model.source_folders.clone(),
-                    "source",
-                    Command::SetSourceFolders,
-                );
-            });
+        self.setup_summary(ui, model);
     }
-
-    fn apply_folder_change(
-        &mut self,
-        change: FolderChange,
-        mut folders: Vec<PathBuf>,
-        kind: &str,
-        command: fn(Vec<PathBuf>) -> Command,
-    ) {
-        match change {
-            FolderChange::None => return,
-            FolderChange::Remove(index) => {
-                folders.remove(index);
-            }
-            FolderChange::Add(path) => match folders::existing_folder(kind, &path) {
-                Ok(folder) if !folders.contains(&folder) => folders.push(folder),
-                Ok(_) => return,
-                Err(_) => {
-                    self.folder_error = Some(format!("{path} is not a folder"));
-                    return;
-                }
-            },
-        }
-        self.folder_error = None;
-        self.send(command(folders));
-    }
-}
-
-enum FolderChange {
-    None,
-    Add(String),
-    Remove(usize),
-}
-
-fn folder_section(
-    ui: &mut Ui,
-    title: &str,
-    hint: &str,
-    folders: &[PathBuf],
-    input: &mut String,
-) -> FolderChange {
-    let mut change = FolderChange::None;
-    section_title(ui, title);
-    for (index, folder) in folders.iter().enumerate() {
-        ui.horizontal(|ui| {
-            ui.add_space(12.0);
-            paint_folder_icon(ui);
-            let text = folder.display().to_string();
-            let room = ui.available_width() - 34.0;
-            ui.scope(|ui| {
-                ui.set_max_width(room);
-                ui.add(egui::Label::new(RichText::new(&text).color(TEXT)).truncate())
-                    .on_hover_text(&text);
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(8.0);
-                if ui
-                    .add(egui::Button::new(RichText::new("×").color(TEXT_DIM)).frame(false))
-                    .on_hover_text("Remove")
-                    .clicked()
-                {
-                    change = FolderChange::Remove(index);
-                }
-            });
-        });
-    }
-    ui.horizontal(|ui| {
-        ui.add_space(12.0);
-        let browse = browse_button(ui);
-        let width = ui.available_width() - 60.0;
-        let edit = ui.add(
-            egui::TextEdit::singleline(input)
-                .hint_text("Paste a folder path")
-                .desired_width(width),
-        );
-        let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if (ui.button("Add").clicked() || entered) && !input.trim().is_empty() {
-            change = FolderChange::Add(input.trim().to_string());
-            input.clear();
-        }
-        if let Some(path) = browse {
-            change = FolderChange::Add(path);
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.add_space(12.0);
-        ui.label(RichText::new(hint).color(TEXT_FAINT).small());
-    });
-    ui.add_space(10.0);
-    change
-}
-
-/// A native folder picker on Windows. Elsewhere the path is typed.
-#[cfg(windows)]
-fn browse_button(ui: &mut Ui) -> Option<String> {
-    if ui.button("Browse...").clicked() {
-        return rfd::FileDialog::new()
-            .pick_folder()
-            .map(|path| path.display().to_string());
-    }
-    None
-}
-
-#[cfg(not(windows))]
-fn browse_button(_ui: &mut Ui) -> Option<String> {
-    None
 }
 
 fn section_title(ui: &mut Ui, title: &str) {
@@ -1979,6 +1866,21 @@ fn paint_memory_icon(ui: &Ui, center: Pos2, color: Color32) {
         );
         painter.rect_filled(bar, 1.0, color);
     }
+}
+
+/// An outlined folder for the activity bar.
+fn paint_folders_icon(ui: &Ui, center: Pos2, color: Color32) {
+    let painter = ui.painter();
+    let stroke = Stroke::new(1.6, color);
+    let body = Rect::from_center_size(center + vec2(0.0, 1.5), vec2(20.0, 14.0));
+    painter.rect_stroke(body, 2.0, stroke, egui::StrokeKind::Middle);
+    painter.line_segment(
+        [
+            body.left_top() + vec2(1.0, -3.0),
+            body.left_top() + vec2(8.0, -3.0),
+        ],
+        stroke,
+    );
 }
 
 fn paint_folder_icon(ui: &mut Ui) {
