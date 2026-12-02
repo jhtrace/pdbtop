@@ -85,8 +85,6 @@ impl System for WindowsSystem {
     }
 
     fn heap_snapshot(&mut self) -> Option<HeapSnapshot> {
-        let heap = self.heap.as_ref()?;
-        let snapshot = heap.ledger().snapshot();
-        Some(snapshot)
+        Some(self.heap.as_ref()?.snapshot())
     }
 }

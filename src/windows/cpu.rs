@@ -4,17 +4,16 @@
 //! of the shared "NT Kernel Logger", so pdbtop does not fight with other
 //! tools that use that one.
 
-use std::mem;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
-use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::System::Diagnostics::Etw::{
     CLASSIC_EVENT_ID, EVENT_RECORD, EVENT_TRACE_FLAG_PROFILE, EVENT_TRACE_SYSTEM_LOGGER_MODE,
-    TraceSetInformation, TraceStackTracingInfo,
 };
 use windows_sys::core::GUID;
 
-use super::session::{Session, SessionProperties, raw_event, same_guid};
+use super::session::{
+    STACK_WALK_GUID, STACK_WALK_OPCODE, Session, SessionProperties, raw_event, same_guid,
+};
 use crate::events::{parse_sample, parse_stack_walk};
 use crate::profile::{Recorder, Tick};
 
@@ -26,10 +25,6 @@ const SESSION_GUID: GUID = GUID::from_u128(0x6a1f_3b52_8c4e_4d7a_9b21_5e0c_d3f4_
 /// Provider of the `SampledProfile` event (opcode 46).
 const PERF_INFO_GUID: GUID = GUID::from_u128(0xce1dbfb4_137e_4da6_87b0_3f59aa102cbc);
 const SAMPLED_PROFILE_OPCODE: u8 = 46;
-
-/// Provider of the `Stack` event (opcode 32) that carries call stacks.
-const STACK_WALK_GUID: GUID = GUID::from_u128(0xdef2fe46_7bd6_4b80_bd94_f57fe20d0ce3);
-const STACK_WALK_OPCODE: u8 = 32;
 
 /// Buffer sizes in KB. 32 x 256 KB = 8 MB at most, enough for busy
 /// machines without making pdbtop itself heavy.
@@ -57,23 +52,11 @@ impl CpuSession {
         let session = Session::start(SESSION_NAME, properties)?;
 
         // Ask for a call stack on every SampledProfile event.
-        let stack_events = [CLASSIC_EVENT_ID {
+        session.enable_stacks(&[CLASSIC_EVENT_ID {
             EventGuid: PERF_INFO_GUID,
             Type: SAMPLED_PROFILE_OPCODE,
             Reserved: [0; 7],
-        }];
-        // SAFETY: the pointer and length describe `stack_events`.
-        let status = unsafe {
-            TraceSetInformation(
-                session.handle,
-                TraceStackTracingInfo,
-                stack_events.as_ptr().cast(),
-                mem::size_of_val(&stack_events) as u32,
-            )
-        };
-        if status != ERROR_SUCCESS {
-            return Err(format!("could not turn on call stacks (error {status})"));
-        }
+        }])?;
 
         session.spawn_reader(on_event)?;
         Ok(CpuSession { _session: session })

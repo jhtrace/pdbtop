@@ -10,16 +10,22 @@ use std::thread;
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, FALSE, TRUE};
 use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 use windows_sys::Win32::System::Diagnostics::Etw::{
-    CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_HEADER_FLAG_64_BIT_HEADER, EVENT_RECORD,
-    EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES,
-    EVENT_TRACE_REAL_TIME_MODE, OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD,
-    PROCESS_TRACE_MODE_REAL_TIME, ProcessTrace, StartTraceW, WNODE_FLAG_TRACED_GUID,
+    CLASSIC_EVENT_ID, CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW,
+    EVENT_HEADER_FLAG_64_BIT_HEADER, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW,
+    EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, OpenTraceW,
+    PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, ProcessTrace, StartTraceW,
+    TraceSetInformation, TraceStackTracingInfo, WNODE_FLAG_TRACED_GUID,
 };
 use windows_sys::core::GUID;
 
 /// Every session pdbtop may start. All of them are stopped when the
 /// console closes, whether they are running or not.
 pub const SESSION_NAMES: &[&str] = &["pdbtop", "pdbtop-heap"];
+
+/// Provider of the `Stack` event (opcode 32) that carries call stacks for
+/// events picked with `TraceStackTracingInfo`.
+pub const STACK_WALK_GUID: GUID = GUID::from_u128(0xdef2fe46_7bd6_4b80_bd94_f57fe20d0ce3);
+pub const STACK_WALK_OPCODE: u8 = 32;
 
 /// Called on the reader thread for every event.
 pub type Callback = unsafe extern "system" fn(*mut EVENT_RECORD);
@@ -75,6 +81,24 @@ impl Session {
         unsafe { SetConsoleCtrlHandler(Some(on_console_close), TRUE) };
 
         Ok(Session { handle, name })
+    }
+
+    /// Asks for a call stack on each of the given classic events. The
+    /// stacks arrive as separate StackWalk events right after them.
+    pub fn enable_stacks(&self, events: &[CLASSIC_EVENT_ID]) -> Result<(), String> {
+        // SAFETY: the pointer and length describe `events`.
+        let status = unsafe {
+            TraceSetInformation(
+                self.handle,
+                TraceStackTracingInfo,
+                events.as_ptr().cast(),
+                mem::size_of_val(events) as u32,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(format!("could not turn on call stacks (error {status})"));
+        }
+        Ok(())
     }
 
     /// Reads events on a new thread until the session stops.
@@ -141,6 +165,8 @@ pub struct RawEvent<'a> {
     pub provider: GUID,
     pub opcode: u8,
     pub process_id: u32,
+    pub thread_id: u32,
+    pub timestamp: u64,
     pub data: &'a [u8],
     pub pointer_size: usize,
 }
@@ -167,6 +193,8 @@ pub unsafe fn raw_event<'a>(record: *const EVENT_RECORD) -> Option<RawEvent<'a>>
         provider: header.ProviderId,
         opcode: header.EventDescriptor.Opcode,
         process_id: header.ProcessId,
+        thread_id: header.ThreadId,
+        timestamp: header.TimeStamp as u64,
         data,
         pointer_size,
     })

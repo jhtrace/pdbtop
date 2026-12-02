@@ -2,24 +2,28 @@
 //!
 //! The `Microsoft-Windows-Heap` provider lives in ntdll inside every
 //! process. We turn it on only for the processes being watched (a PID
-//! filter) and ask ETW to attach the user call stack to each event.
+//! filter) and ask for a call stack on each allocation, which ETW sends as
+//! a separate StackWalk event right after it.
 //!
 //! This costs the watched program real time: every malloc, new and free
-//! writes an event and walks the stack. That is why it is opt in.
+//! writes an event, and every allocation walks the stack. That is why it
+//! is opt in.
 
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::System::Diagnostics::Etw::{
-    ENABLE_TRACE_PARAMETERS, ENABLE_TRACE_PARAMETERS_VERSION_2, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-    EVENT_ENABLE_PROPERTY_STACK_TRACE, EVENT_FILTER_DESCRIPTOR, EVENT_FILTER_TYPE_PID,
-    EVENT_HEADER_EXT_TYPE_STACK_TRACE64, EVENT_RECORD, EnableTraceEx2, TRACE_LEVEL_VERBOSE,
+    CLASSIC_EVENT_ID, ENABLE_TRACE_PARAMETERS, ENABLE_TRACE_PARAMETERS_VERSION_2,
+    EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_FILTER_DESCRIPTOR, EVENT_FILTER_TYPE_PID,
+    EVENT_RECORD, EnableTraceEx2, TRACE_LEVEL_VERBOSE,
 };
 use windows_sys::core::GUID;
 
-use super::session::{Session, SessionProperties, raw_event, same_guid};
-use crate::events::{parse_heap_event, parse_stack_trace64};
-use crate::memory::HeapLedger;
+use super::session::{
+    STACK_WALK_GUID, STACK_WALK_OPCODE, Session, SessionProperties, raw_event, same_guid,
+};
+use crate::events::{HEAP_ALLOC_OPCODE, HEAP_REALLOC_OPCODE, parse_heap_event, parse_stack_walk};
+use crate::memory::{HeapRecorder, HeapSnapshot};
 
 const SESSION_NAME: &str = "pdbtop-heap";
 
@@ -33,7 +37,8 @@ pub const MAX_PIDS: usize = 8;
 const BUFFER_SIZE_KB: u32 = 512;
 const MIN_BUFFERS: u32 = 64;
 
-static LEDGER: LazyLock<Mutex<HeapLedger>> = LazyLock::new(|| Mutex::new(HeapLedger::default()));
+static RECORDER: LazyLock<Mutex<HeapRecorder>> =
+    LazyLock::new(|| Mutex::new(HeapRecorder::default()));
 
 pub struct HeapSession {
     _session: Session,
@@ -50,6 +55,18 @@ impl HeapSession {
         properties.properties.BufferSize = BUFFER_SIZE_KB;
         properties.properties.MinimumBuffers = MIN_BUFFERS;
         let session = Session::start(SESSION_NAME, properties)?;
+
+        // Frees need no stack: the block already has the one from its
+        // allocation.
+        let stack_event = |opcode| CLASSIC_EVENT_ID {
+            EventGuid: HEAP_GUID,
+            Type: opcode,
+            Reserved: [0; 7],
+        };
+        session.enable_stacks(&[
+            stack_event(HEAP_ALLOC_OPCODE),
+            stack_event(HEAP_REALLOC_OPCODE),
+        ])?;
         session.spawn_reader(on_event)?;
 
         let mut filter = EVENT_FILTER_DESCRIPTOR {
@@ -59,7 +76,7 @@ impl HeapSession {
         };
         let parameters = ENABLE_TRACE_PARAMETERS {
             Version: ENABLE_TRACE_PARAMETERS_VERSION_2,
-            EnableProperty: EVENT_ENABLE_PROPERTY_STACK_TRACE,
+            EnableProperty: 0,
             ControlFlags: 0,
             SourceId: GUID::from_u128(0),
             EnableFilterDesc: &mut filter,
@@ -84,8 +101,8 @@ impl HeapSession {
         Ok(HeapSession { _session: session })
     }
 
-    pub fn ledger(&self) -> MutexGuard<'static, HeapLedger> {
-        lock_ledger()
+    pub fn snapshot(&self) -> HeapSnapshot {
+        lock_recorder().snapshot()
     }
 }
 
@@ -94,41 +111,26 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     let Some(event) = (unsafe { raw_event(record) }) else {
         return;
     };
-    if !same_guid(&event.provider, &HEAP_GUID) {
-        return;
-    }
-    let Some(heap_event) = parse_heap_event(event.opcode, event.data, event.pointer_size) else {
-        return;
-    };
-    // SAFETY: same record as above.
-    let frames = unsafe { attached_stack(record) };
-    lock_ledger().apply(event.process_id, heap_event, frames);
-}
-
-/// The call stack ETW attached to the event, innermost frame first.
-unsafe fn attached_stack(record: *const EVENT_RECORD) -> Vec<u64> {
-    // SAFETY: ETW passes a valid record; ExtendedData has
-    // ExtendedDataCount items, each pointing at DataSize bytes.
-    unsafe {
-        let record = &*record;
-        if record.ExtendedData.is_null() {
-            return Vec::new();
+    if same_guid(&event.provider, &HEAP_GUID) {
+        if let Some(heap_event) = parse_heap_event(event.opcode, event.data, event.pointer_size) {
+            lock_recorder().add_event(
+                event.process_id,
+                event.thread_id,
+                event.timestamp,
+                heap_event,
+            );
         }
-        let items =
-            std::slice::from_raw_parts(record.ExtendedData, record.ExtendedDataCount as usize);
-        for item in items {
-            if item.ExtType as u32 == EVENT_HEADER_EXT_TYPE_STACK_TRACE64 && item.DataPtr != 0 {
-                let data =
-                    std::slice::from_raw_parts(item.DataPtr as *const u8, item.DataSize as usize);
-                return parse_stack_trace64(data);
-            }
-        }
-        Vec::new()
+    } else if same_guid(&event.provider, &STACK_WALK_GUID)
+        && event.opcode == STACK_WALK_OPCODE
+        && let Some(stack) = parse_stack_walk(event.data, event.pointer_size)
+    {
+        lock_recorder().add_stack(stack);
     }
 }
 
-fn lock_ledger() -> MutexGuard<'static, HeapLedger> {
-    LEDGER
+/// A panic while holding the lock must not stop tracing for good.
+fn lock_recorder() -> MutexGuard<'static, HeapRecorder> {
+    RECORDER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }

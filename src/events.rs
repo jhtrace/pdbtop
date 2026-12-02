@@ -110,17 +110,6 @@ pub fn parse_heap_event(opcode: u8, data: &[u8], pointer_size: usize) -> Option<
     }
 }
 
-/// The stack ETW attaches to an event when asked for one
-/// (`EVENT_EXTENDED_ITEM_STACK_TRACE64`): a u64 match id, then one u64 per
-/// frame, innermost first.
-pub fn parse_stack_trace64(data: &[u8]) -> Vec<u64> {
-    let (frames, _) = data.get(8..).unwrap_or_default().as_chunks::<8>();
-    frames
-        .iter()
-        .map(|frame| u64::from_le_bytes(*frame))
-        .collect()
-}
-
 fn read_u32(data: &[u8], offset: usize) -> Option<u32> {
     let bytes = data.get(offset..offset + 4)?;
     Some(u32::from_le_bytes(bytes.try_into().ok()?))
@@ -222,15 +211,6 @@ mod tests {
 
         assert_eq!(parse_heap_event(HEAP_ALLOC_OPCODE, &free, 8), None);
         assert_eq!(parse_heap_event(99, &alloc, 8), None);
-    }
-
-    #[test]
-    fn reads_attached_stack() {
-        let mut data = 7u64.to_le_bytes().to_vec();
-        data.extend_from_slice(&0x1000u64.to_le_bytes());
-        data.extend_from_slice(&0x2000u64.to_le_bytes());
-        assert_eq!(parse_stack_trace64(&data), vec![0x1000, 0x2000]);
-        assert!(parse_stack_trace64(&[1, 2]).is_empty());
     }
 
     #[test]

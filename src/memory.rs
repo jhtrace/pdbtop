@@ -8,8 +8,12 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
-use crate::events::HeapEvent;
+use crate::events::{HeapEvent, StackWalk};
 use crate::profile::{CallPath, Filter, Location, Resolver, is_kernel};
+
+/// Allocations waiting for their stack event. Stacks normally follow
+/// right away, so this only guards against stacks that never come.
+const MAX_WAITING: usize = 100_000;
 
 /// Upper bounds so a program with millions of live blocks cannot make
 /// pdbtop itself use gigabytes. Past these, new blocks are counted as
@@ -125,17 +129,13 @@ impl HeapLedger {
         }
     }
 
-    /// A copy of the stacks that still hold memory. Taken under the lock
-    /// and then worked on without it, so symbol lookups never hold up the
-    /// ETW callback.
+    /// A copy of every stack seen so far. Taken under the lock and then
+    /// worked on without it, so symbol lookups never hold up the ETW
+    /// callback. Stacks that hold nothing now are kept for their
+    /// allocation counts.
     pub fn snapshot(&self) -> HeapSnapshot {
         HeapSnapshot {
-            stacks: self
-                .stacks
-                .iter()
-                .filter(|stack| stack.live_blocks > 0)
-                .cloned()
-                .collect(),
+            stacks: self.stacks.clone(),
             dropped: self.dropped,
         }
     }
@@ -158,6 +158,32 @@ impl HeapLedger {
         totals.allocations += 1;
         self.live
             .insert((pid, address), Block { stack, size, heap });
+    }
+
+    /// Moves a live block to the call stack that allocated it. The stack
+    /// arrives as a separate event right after the allocation.
+    fn set_stack(&mut self, pid: u32, address: u64, frames: Vec<u64>) {
+        let Some(block) = self.live.get(&(pid, address)) else {
+            return; // already freed
+        };
+        let (old, size) = (block.stack, block.size);
+        let Some(new) = self.stack_id(pid, frames) else {
+            return;
+        };
+        if new == old {
+            return;
+        }
+        let from = &mut self.stacks[old];
+        from.live_bytes -= size;
+        from.live_blocks -= 1;
+        from.allocations -= 1;
+        let to = &mut self.stacks[new];
+        to.live_bytes += size;
+        to.live_blocks += 1;
+        to.allocations += 1;
+        if let Some(block) = self.live.get_mut(&(pid, address)) {
+            block.stack = new;
+        }
     }
 
     fn remove(&mut self, pid: u32, address: u64) {
@@ -186,6 +212,65 @@ impl HeapLedger {
         });
         self.stack_ids.insert(key, id);
         Some(id)
+    }
+}
+
+/// Feeds heap events and their stacks into the ledger.
+///
+/// Like CPU samples, a stack can come in two parts (kernel and user) with
+/// the same thread and timestamp, so the last stack is held back until the
+/// next event shows it is complete.
+#[derive(Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct HeapRecorder {
+    ledger: HeapLedger,
+    /// (thread, timestamp) of an allocation -> (process, address).
+    waiting: HashMap<(u32, u64), (u32, u64)>,
+    pending: Option<StackWalk>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl HeapRecorder {
+    pub fn add_event(&mut self, pid: u32, thread_id: u32, timestamp: u64, event: HeapEvent) {
+        self.flush_pending();
+        let new_block = match &event {
+            HeapEvent::Alloc { address, .. } => Some(*address),
+            HeapEvent::Realloc { new_address, .. } => Some(*new_address),
+            _ => None,
+        };
+        self.ledger.apply(pid, event, Vec::new());
+        if let Some(address) = new_block {
+            if self.waiting.len() >= MAX_WAITING {
+                self.waiting.clear();
+            }
+            self.waiting.insert((thread_id, timestamp), (pid, address));
+        }
+    }
+
+    pub fn add_stack(&mut self, stack: StackWalk) {
+        if let Some(pending) = &mut self.pending
+            && pending.timestamp == stack.timestamp
+            && pending.thread_id == stack.thread_id
+        {
+            pending.frames.extend(stack.frames);
+            return;
+        }
+        self.flush_pending();
+        self.pending = Some(stack);
+    }
+
+    pub fn snapshot(&mut self) -> HeapSnapshot {
+        self.flush_pending();
+        self.ledger.snapshot()
+    }
+
+    fn flush_pending(&mut self) {
+        let Some(stack) = self.pending.take() else {
+            return;
+        };
+        if let Some((pid, address)) = self.waiting.remove(&(stack.thread_id, stack.timestamp)) {
+            self.ledger.set_stack(pid, address, stack.frames);
+        }
     }
 }
 
@@ -272,7 +357,11 @@ pub fn build_heap_report(
         }
     }
 
-    let mut rows: Vec<HeapRow> = rows.into_values().collect();
+    // Functions whose memory was all freed are not interesting here.
+    let mut rows: Vec<HeapRow> = rows
+        .into_values()
+        .filter(|row| row.live_blocks > 0)
+        .collect();
     rows.sort_by_key(|row| (Reverse(row.live_bytes), row.function.clone()));
     rows
 }
@@ -289,7 +378,7 @@ pub fn heap_call_paths(
 
     let mut merged: HashMap<Vec<(String, String, u32)>, CallPath> = HashMap::new();
     for stack in &snapshot.stacks {
-        if stack.pid != row.pid {
+        if stack.pid != row.pid || stack.live_blocks == 0 {
             continue;
         }
         let (start, location) = blame(stack.pid, &stack.frames, resolver);
@@ -381,6 +470,53 @@ mod tests {
         assert_eq!(rows[0].live_bytes, 50);
         assert_eq!(rows[0].live_blocks, 1);
         assert_eq!(rows[0].allocations, 2);
+    }
+
+    #[test]
+    fn allocation_count_survives_a_freed_stack() {
+        let mut ledger = HeapLedger::default();
+        ledger.apply(7, alloc(0xa0, 100), vec![0x1000, 0x2000, 0x3000]);
+        ledger.apply(7, alloc(0xb0, 100), vec![0x1000, 0x2000, 0x4000]);
+        ledger.apply(7, free(0xa0), Vec::new());
+
+        let rows = build_heap_report(&ledger.snapshot(), &Filter::default(), &mut FakeResolver);
+        assert_eq!(rows[0].function, "Cache::Add");
+        assert_eq!(rows[0].allocations, 2);
+        assert_eq!(rows[0].live_blocks, 1);
+    }
+
+    #[test]
+    fn stacks_arriving_after_the_allocation_are_attached() {
+        let mut recorder = HeapRecorder::default();
+        recorder.add_event(7, 1, 100, alloc(0xa0, 100));
+        recorder.add_stack(StackWalk {
+            timestamp: 100,
+            process_id: 7,
+            thread_id: 1,
+            frames: vec![0xFFFF_F800_0000_1000],
+        });
+        recorder.add_stack(StackWalk {
+            timestamp: 100,
+            process_id: 7,
+            thread_id: 1,
+            frames: vec![0x1000, 0x2000, 0x3000],
+        });
+        // Freed before its stack shows up: nothing to attach.
+        recorder.add_event(7, 1, 101, alloc(0xb0, 50));
+        recorder.add_event(7, 1, 102, free(0xb0));
+        recorder.add_stack(StackWalk {
+            timestamp: 101,
+            process_id: 7,
+            thread_id: 1,
+            frames: vec![0x1000, 0x4000],
+        });
+
+        let snapshot = recorder.snapshot();
+        let rows = build_heap_report(&snapshot, &Filter::default(), &mut FakeResolver);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].function, "Cache::Add");
+        assert_eq!(rows[0].live_bytes, 100);
+        assert_eq!(rows[0].allocations, 1);
     }
 
     #[test]
