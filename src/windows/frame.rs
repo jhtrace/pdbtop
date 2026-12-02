@@ -120,11 +120,11 @@ fn variables(handle: HANDLE, address: u64) -> Vec<Variable> {
     let mut variables: Vec<Variable> = found
         .into_iter()
         .map(|found| {
-            let size = if found.size > 0 {
-                found.size as u64
-            } else {
-                type_u64(handle, found.module, found.type_index, TI_GET_LENGTH).unwrap_or(0)
-            };
+            // SYMBOL_INFO.Size is not the variable's size for locals, so
+            // the type decides; Size is only a fallback.
+            let size = type_u64(handle, found.module, found.type_index, TI_GET_LENGTH)
+                .filter(|length| *length > 0)
+                .unwrap_or(found.size as u64);
             Variable {
                 name: printable(&found.name),
                 type_name: printable(&cut(type_name(handle, found.module, found.type_index, 0))),
@@ -159,6 +159,8 @@ unsafe extern "system" fn collect(
             len = len.min(info.MaxNameLen as usize);
         }
         let name = std::slice::from_raw_parts(info.Name.as_ptr(), len);
+        // Some DbgHelp versions count the terminating NUL in NameLen.
+        let name = name.split(|c| *c == 0).next().unwrap_or(name);
         found.push(Found {
             name: String::from_utf16_lossy(name),
             flags: info.Flags,
