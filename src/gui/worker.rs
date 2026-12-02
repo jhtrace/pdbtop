@@ -244,6 +244,8 @@ impl Worker {
             Command::SetSymbolFolders(folders) => {
                 system.set_symbol_folders(&pdb_folder_list(&folders));
                 state.symbol_folders = folders;
+                // New PDBs can add variables to the frame already shown.
+                self.frame_for = None;
             }
             Command::SetSourceFolders(folders) => {
                 self.source_map =
