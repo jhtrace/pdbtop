@@ -398,7 +398,7 @@ fn build_detail(
         }
     };
 
-    let source_path = file.as_deref().map(|file| options.source_map.apply(file));
+    let source_path = file.as_deref().map(|file| options.source_map.find(file));
     let source = match &source_path {
         Some(path) => source::read_around(path, line, SOURCE_CONTEXT),
         None => Err("no line information (is the PDB next to the binary?)".to_string()),

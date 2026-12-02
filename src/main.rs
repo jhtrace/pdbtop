@@ -2,6 +2,9 @@ mod demo;
 // The event decoders are only called from the Windows ETW code.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod events;
+// PDB folder search is only used on Windows.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod folders;
 mod memory;
 mod profile;
 mod source;
@@ -31,9 +34,15 @@ struct Args {
     #[arg(long)]
     name: Option<String>,
 
-    /// Extra folders to search for PDB files. Can be repeated.
+    /// Folder with PDB files, searched with its subfolders. Can be repeated.
     #[arg(long = "symbols", value_name = "DIR")]
     symbol_paths: Vec<String>,
+
+    /// Folder with a copy of the source code. Files are matched by the end
+    /// of their build path, so the build machine's folders do not matter.
+    /// Can be repeated.
+    #[arg(long = "source", value_name = "DIR")]
+    source_folders: Vec<String>,
 
     /// Rewrite source paths from the build machine, as FROM=TO. Can be repeated.
     #[arg(long = "source-map", value_name = "FROM=TO")]
@@ -80,7 +89,10 @@ fn run(args: Args) -> Result<(), String> {
             name: args.name.clone(),
         },
         window_seconds: args.window as usize,
-        source_map: SourceMap::parse(&args.source_map)?,
+        source_map: SourceMap::new(
+            &args.source_map,
+            folder_args("--source", &args.source_folders)?,
+        )?,
     };
 
     if args.demo {
@@ -88,6 +100,13 @@ fn run(args: Args) -> Result<(), String> {
         return show(&mut system, &options, &args);
     }
     run_on_this_machine(&options, &args)
+}
+
+fn folder_args(option: &str, values: &[String]) -> Result<Vec<std::path::PathBuf>, String> {
+    values
+        .iter()
+        .map(|value| folders::existing_folder(option, value))
+        .collect()
 }
 
 fn show(system: &mut dyn System, options: &Options, args: &Args) -> Result<(), String> {
@@ -106,7 +125,12 @@ fn run_on_this_machine(options: &Options, args: &Args) -> Result<(), String> {
                 .to_string(),
         );
     }
-    let mut system = windows::WindowsSystem::start(&args.symbol_paths, &options.filter, args.heap)?;
+    let symbol_folders: Vec<String> = folder_args("--symbols", &args.symbol_paths)?
+        .iter()
+        .flat_map(|folder| folders::pdb_folders(folder))
+        .map(|folder| folder.display().to_string())
+        .collect();
+    let mut system = windows::WindowsSystem::start(&symbol_folders, &options.filter, args.heap)?;
     show(&mut system, options, args)
 }
 
