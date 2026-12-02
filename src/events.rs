@@ -114,10 +114,10 @@ pub fn parse_heap_event(opcode: u8, data: &[u8], pointer_size: usize) -> Option<
 /// (`EVENT_EXTENDED_ITEM_STACK_TRACE64`): a u64 match id, then one u64 per
 /// frame, innermost first.
 pub fn parse_stack_trace64(data: &[u8]) -> Vec<u64> {
-    data.get(8..)
-        .unwrap_or_default()
-        .chunks_exact(8)
-        .map(|chunk| read_pointer(chunk, 8))
+    let (frames, _) = data.get(8..).unwrap_or_default().as_chunks::<8>();
+    frames
+        .iter()
+        .map(|frame| u64::from_le_bytes(*frame))
         .collect()
 }
 
