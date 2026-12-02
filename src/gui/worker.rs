@@ -237,7 +237,6 @@ pub fn spawn(
             },
             settings,
             frame_for: None,
-            thread_stacks: HashMap::new(),
             names: HashMap::new(),
             thread_names: HashMap::new(),
             alive: Default::default(),
@@ -319,8 +318,6 @@ struct Worker {
     names: HashMap<u32, String>,
     /// Which row and address `state.stack_frame` belongs to.
     frame_for: Option<(RowKey, u64)>,
-    /// The last CPU sample of each thread, for what it is running.
-    thread_stacks: HashMap<u32, (u32, Vec<u64>)>,
     settings: Settings,
 }
 
@@ -353,13 +350,9 @@ impl Worker {
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
-            let mut tick = system.take_tick();
+            let tick = system.take_tick();
             let waits = system.take_waits();
             if !self.state.paused {
-                if self.thread_stacks.len() > 20_000 {
-                    self.thread_stacks.clear();
-                }
-                self.thread_stacks.extend(std::mem::take(&mut tick.threads));
                 self.record_history(&tick, system.as_mut());
                 self.window.push(tick);
                 if let Some(waits) = waits {
@@ -746,6 +739,7 @@ impl Worker {
         let mut tids: Vec<u32> = self.alive.iter().copied().collect();
         tids.extend(stats.keys().filter(|tid| !self.alive.contains(tid)));
         let longest = self.wait_window.longest_waits();
+        let thread_stacks = self.window.thread_stacks();
         let recording = self.state.wait_pid == Some(pid);
         let mut rows: Vec<ThreadRow> = tids
             .into_iter()
@@ -753,8 +747,7 @@ impl Worker {
                 let (name, start) = self.thread_names.get(&tid).cloned().unwrap_or_default();
                 let stats = stats.get(&tid).copied().unwrap_or_default();
                 let alive = self.alive.contains(&tid);
-                let ran_in = self
-                    .thread_stacks
+                let ran_in = thread_stacks
                     .get(&tid)
                     .filter(|(stack_pid, _)| *stack_pid == pid)
                     .and_then(|(_, frames)| blame(pid, frames, system))

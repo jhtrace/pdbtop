@@ -118,6 +118,7 @@ impl ThreadMap {
         painter.rect_filled(rect, 4.0, SIDE);
 
         let balls = balls(rows, links);
+        let all_links = links;
         let links: Vec<&WakeLink> = links
             .iter()
             .filter(|l| balls.iter().any(|b| b.tid == l.from))
@@ -291,7 +292,7 @@ impl ThreadMap {
         if let Some(ball) = picked
             && let Some(row) = ball.row.map(|index| &rows[index])
         {
-            details(ui, panel, ball, row, &links, rows);
+            details(ui, panel, ball, row, all_links, rows);
         }
 
         self.holding = hovered.is_some();
@@ -517,7 +518,7 @@ fn details(
     area: Rect,
     ball: &Ball,
     row: &ThreadRow,
-    links: &[&WakeLink],
+    links: &[WakeLink],
     rows: &[ThreadRow],
 ) {
     let name = |tid: u32| {
@@ -525,9 +526,9 @@ fn details(
             .find(|r| r.tid == tid)
             .map_or(tid.to_string(), ThreadRow::label)
     };
-    let mut woken_by: Vec<&&WakeLink> = links.iter().filter(|l| l.to == row.tid).collect();
+    let mut woken_by: Vec<&WakeLink> = links.iter().filter(|l| l.to == row.tid).collect();
     woken_by.sort_by_key(|l| std::cmp::Reverse(l.stats.count));
-    let mut woke: Vec<&&WakeLink> = links.iter().filter(|l| l.from == row.tid).collect();
+    let mut woke: Vec<&WakeLink> = links.iter().filter(|l| l.from == row.tid).collect();
     woke.sort_by_key(|l| std::cmp::Reverse(l.stats.count));
 
     let width = area.width();
@@ -556,7 +557,7 @@ fn details(
             )));
             ui.label(small(format!("{} waits", row.stats.waits)));
             let list =
-                |ui: &mut Ui, title: &str, links: &[&&WakeLink], other: fn(&WakeLink) -> u32| {
+                |ui: &mut Ui, title: &str, links: &[&WakeLink], other: fn(&WakeLink) -> u32| {
                     if links.is_empty() {
                         return;
                     }

@@ -118,6 +118,8 @@ struct Second {
     samples: u64,
     idle_samples: u64,
     stacks: Vec<(u32, u64)>,
+    /// (thread, stack id) of each thread's last sample in the second.
+    threads: Vec<(u32, u32)>,
 }
 
 /// The samples the table is computed from: a running total since the
@@ -152,6 +154,7 @@ impl Window {
         for (key, count) in &tick.stacks {
             *self.total.stacks.entry(key.clone()).or_default() += count;
         }
+        self.total.threads.extend(tick.threads.clone());
         self.total_seconds += 1;
 
         if self.stacks.len() > MAX_HISTORY_STACKS {
@@ -163,14 +166,15 @@ impl Window {
             samples: tick.samples,
             idle_samples: tick.idle_samples,
             stacks: Vec::with_capacity(tick.stacks.len()),
+            threads: Vec::with_capacity(tick.threads.len()),
         };
         for (key, count) in tick.stacks {
-            let next_id = self.stacks.len() as u32;
-            let id = *self.stack_ids.entry(key.clone()).or_insert_with(|| {
-                self.stacks.push(key);
-                next_id
-            });
+            let id = self.stack_id(key);
             second.stacks.push((id, count));
+        }
+        for (tid, key) in tick.threads {
+            let id = self.stack_id(key);
+            second.threads.push((tid, id));
         }
         if self.history.len() == HISTORY_SECONDS {
             self.history.pop_front();
@@ -178,6 +182,14 @@ impl Window {
         self.history.push_back(second);
         self.next += 1;
         self.update_view();
+    }
+
+    fn stack_id(&mut self, key: (u32, Vec<u64>)) -> u32 {
+        let next_id = self.stacks.len() as u32;
+        *self.stack_ids.entry(key.clone()).or_insert_with(|| {
+            self.stacks.push(key);
+            next_id
+        })
     }
 
     pub fn set_period(&mut self, period: Period) {
@@ -196,6 +208,9 @@ impl Window {
         self.total
             .stacks
             .retain(|(stack_pid, _), _| *stack_pid != pid);
+        self.total
+            .threads
+            .retain(|_, (stack_pid, _)| *stack_pid != pid);
         let stacks = &self.stacks;
         for second in &mut self.history {
             second
@@ -247,6 +262,9 @@ impl Window {
                     .entry(self.stacks[*id as usize].clone())
                     .or_default() += count;
             }
+            for (tid, id) in &second.threads {
+                view.threads.insert(*tid, self.stacks[*id as usize].clone());
+            }
         }
         self.view = view;
     }
@@ -264,6 +282,16 @@ impl Window {
             Period::All => Box::new(std::iter::once(&self.total)),
             _ => Box::new(std::iter::once(&self.view)),
         }
+    }
+
+    /// The last stack sampled on each thread in the time covered:
+    /// thread id -> (process, frames).
+    pub fn thread_stacks(&self) -> HashMap<u32, (u32, Vec<u64>)> {
+        let mut threads = HashMap::new();
+        for tick in self.ticks() {
+            threads.extend(tick.threads.clone());
+        }
+        threads
     }
 
     /// All samples in the window, idle included.
@@ -746,5 +774,23 @@ mod tests {
         assert_eq!(window.samples(), 100);
         window.set_period(Period::All);
         assert_eq!(window.seconds(), 0);
+    }
+}
+
+#[cfg(test)]
+mod thread_stack_tests {
+    use super::*;
+
+    #[test]
+    fn thread_stacks_follow_the_period() {
+        let mut window = Window::new(Period::All);
+        for frame in [0x1000, 0x2000, 0x3000] {
+            let mut tick = Tick::default();
+            tick.threads.insert(7, (1, vec![frame]));
+            window.push(tick);
+        }
+        assert_eq!(window.thread_stacks()[&7], (1, vec![0x3000]));
+        window.set_period(Period::Range(0, 1));
+        assert_eq!(window.thread_stacks()[&7], (1, vec![0x2000]));
     }
 }
