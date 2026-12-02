@@ -36,13 +36,16 @@ impl MacSystem {
                     .to_string(),
             );
         }
-        Ok(MacSystem {
+        let mut system = MacSystem {
             sampler: sampler::Sampler::start(),
             symbols: symbols::Symbols::new(symbol_folders),
             names: HashMap::new(),
             filter: filter.clone(),
             scanned_at: None,
-        })
+        };
+        // Watch from the first sample on, not from the first tick.
+        system.rescan();
+        Ok(system)
     }
 
     fn rescan(&mut self) {

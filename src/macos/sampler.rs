@@ -132,7 +132,14 @@ fn run(shared: &Mutex<Shared>, stop: &AtomicBool) {
     let mut refused_at: HashMap<u32, Instant> = HashMap::new();
     let mut next = Instant::now();
     while !stop.load(Ordering::Relaxed) {
-        let pids = lock(shared).pids.clone();
+        // Stopping our own threads would stop this one too.
+        let own = std::process::id();
+        let pids: Vec<u32> = lock(shared)
+            .pids
+            .iter()
+            .copied()
+            .filter(|pid| *pid != own)
+            .collect();
         tasks.retain(|pid, _| pids.contains(pid));
         refused_at.retain(|pid, _| pids.contains(pid));
 
@@ -233,11 +240,12 @@ fn stack(task: &Task, thread: thread_act_t) -> Option<Vec<u64>> {
     if unsafe { thread_suspend(thread) } != 0 {
         return None;
     }
-    let registers = registers(thread);
+    // The walk reads the thread's stack, so it must stay stopped until
+    // the walk is done.
+    let frames = registers(thread).map(|(pc, fp)| walk(task, pc & ADDRESS_BITS, fp));
     // SAFETY: undoes the suspend above.
     unsafe { thread_resume(thread) };
-    let (pc, fp) = registers?;
-    Some(walk(task, pc & ADDRESS_BITS, fp))
+    frames
 }
 
 /// Follows the chain of frame records: each holds the caller's frame
