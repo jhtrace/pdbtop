@@ -18,10 +18,10 @@ ratatui = "0.30"
 # software renderer on machines and VMs without a usable GPU. Elsewhere the
 # window is only used for --demo, and OpenGL is enough.
 [target.'cfg(not(windows))'.dependencies]
-eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "x11"] }
+eframe = { version = "0.38.0", default-features = false, features = ["clipboard", "default_fonts", "glow", "x11"] }
 
 [target.'cfg(windows)'.dependencies]
-eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "wgpu"] }
+eframe = { version = "0.38.0", default-features = false, features = ["clipboard", "default_fonts", "wgpu"] }
 rfd = { version = "0.18.0", default-features = false }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
