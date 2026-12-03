@@ -25,14 +25,14 @@ pub struct WindowsSystem {
     symbols: symbols::Symbols,
     names: HashMap<u32, String>,
     bits_32: HashMap<u32, bool>,
-    /// Programs pdbtop turned heap tracing on for, undone on drop.
-    heap_marked: Vec<String>,
+    /// Heap tracing turned on for programs, undone on drop.
+    heap_marked: Vec<heap_flags::Mark>,
 }
 
 impl Drop for WindowsSystem {
     fn drop(&mut self) {
-        for program in &self.heap_marked {
-            heap_flags::unmark(program);
+        for mark in &self.heap_marked {
+            mark.undo();
         }
     }
 }
@@ -71,6 +71,9 @@ pub fn find_filter_pids(filter: &Filter) -> Result<Vec<u32>, String> {
 
 fn heap_pids(filter: &Filter) -> Result<Vec<u32>, String> {
     let pids = find_filter_pids(filter)?;
+    if pids.is_empty() {
+        return Err("--heap needs a running process; none matched --pid or --name".to_string());
+    }
     if pids.len() > heap::MAX_PIDS {
         return Err(format!(
             "--heap can watch at most {} processes and {} match; use --pid",
@@ -130,8 +133,8 @@ impl System for WindowsSystem {
 
     fn trace_heap_from_start(&mut self, pid: u32) -> Result<String, String> {
         let program = self.process_name(pid);
-        if heap_flags::mark(&program)? && !self.heap_marked.contains(&program) {
-            self.heap_marked.push(program.clone());
+        if let Some(mark) = heap_flags::mark(&program)? {
+            self.heap_marked.push(mark);
         }
         Ok(program)
     }
@@ -224,20 +227,22 @@ mod tests {
         let program = system.trace_heap_from_start(first.id()).unwrap();
         let _ = first.kill();
         let _ = first.wait();
+        // As the window does: record without a filter, then start it again.
+        system.start_heap(&[]).unwrap();
         let mut child = std::process::Command::new(&busy)
             .args(["20", "memory"])
             .spawn()
             .unwrap();
-        system.start_heap(&[child.id()]).unwrap();
         std::thread::sleep(std::time::Duration::from_secs(4));
-        let events = system.heap_snapshot().unwrap().events;
+        let snapshot = system.heap_snapshot().unwrap();
+        let from_child = snapshot.stacks.iter().any(|s| s.pid == child.id());
         let _ = child.kill();
         let _ = child.wait();
         drop(system);
         assert_eq!(program, "busy.exe");
         assert!(
-            events > 0,
-            "no heap events from a program marked before it started"
+            snapshot.events > 0 && from_child,
+            "no heap stacks from a program marked before it started"
         );
     }
 }

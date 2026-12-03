@@ -629,8 +629,22 @@ impl Worker {
                                 .filter(|(_, name)| **name == program)
                                 .map(|(pid, _)| *pid)
                                 .collect();
-                            state.heap_waiting = Some(program.clone());
-                            self.heap_restart = Some((program, running));
+                            // Recording runs on without a process filter, so
+                            // the next start is recorded from its first
+                            // allocation; only marked programs send events.
+                            system.stop_heap();
+                            match system.start_heap(&[]) {
+                                Ok(()) => {
+                                    self.heap_started = Instant::now();
+                                    state.heap_silent = false;
+                                    state.heap_waiting = Some(program.clone());
+                                    self.heap_restart = Some((program, running));
+                                }
+                                Err(error) => {
+                                    state.heap_pid = None;
+                                    state.heap_error = Some(error);
+                                }
+                            }
                         }
                         Err(error) => state.heap_error = Some(error),
                     }
@@ -769,11 +783,16 @@ impl Worker {
         let snapshot = system.heap_snapshot();
         match &snapshot {
             Some(snapshot) => {
-                self.state.heap_rows = build_heap_report(snapshot, &Filter::default(), system);
+                let recorded = Filter {
+                    pid: self.state.heap_pid,
+                    name: None,
+                };
+                self.state.heap_rows = build_heap_report(snapshot, &recorded, system);
                 self.state.heap_held = self.state.heap_rows.iter().map(|r| r.live_bytes).sum();
                 self.state.heap_dropped = snapshot.dropped;
-                self.state.heap_silent =
-                    snapshot.events == 0 && self.heap_started.elapsed().as_secs() >= 5;
+                self.state.heap_silent = snapshot.events == 0
+                    && self.state.heap_waiting.is_none()
+                    && self.heap_started.elapsed().as_secs() >= 5;
                 self.state.heap_note = self.state.heap_rows.is_empty().then(|| {
                     heap_note(&HeapProgress {
                         seconds: self.heap_started.elapsed().as_secs(),
@@ -1003,8 +1022,8 @@ impl Worker {
         self.state.wake_links = links;
     }
 
-    /// After HeapFromStart, picks the first new process of that program and
-    /// records its heap, which Windows now traces from its start.
+    /// After HeapFromStart, picks the first new process of that program. The
+    /// recording already holds its heap from its start, so it keeps running.
     fn pick_restarted_program(&mut self, system: &mut dyn System) {
         let Some((program, running)) = &self.heap_restart else {
             return;
@@ -1018,7 +1037,8 @@ impl Worker {
             self.heap_restart = None;
             self.state.heap_waiting = None;
             self.apply(Command::SelectProcess(Some(pid)), system);
-            self.apply(Command::TrackHeap(true), system);
+            self.state.heap_pid = Some(pid);
+            self.heap_protected = system.is_protected(pid);
         }
     }
 

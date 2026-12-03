@@ -5,20 +5,56 @@
 //! builds do not do. The documented way that works everywhere is the
 //! `TracingFlags` value under Image File Execution Options: every new start
 //! of that program then has heap tracing on from its first allocation.
-//! pdbtop sets it only when asked, and removes what it set when it closes.
+//! pdbtop sets it only when asked, and puts back what was there when it
+//! closes.
 
-use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE,
-    RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegQueryValueExW, RegSetValueExW,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegQueryValueExW, RegSetKeyValueW,
+    RegSetValueExW,
 };
 
 const IFEO: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
 const VALUE: &str = "TracingFlags";
 
+/// What `mark` changed, to put back with `undo`.
+#[derive(Debug, PartialEq)]
+pub struct Mark {
+    program: String,
+    /// The value before, or None when there was none.
+    previous: Option<u32>,
+}
+
+impl Mark {
+    /// Puts the value back as it was before `mark`.
+    pub fn undo(&self) {
+        let path = wide(&format!(r"{IFEO}\{}", self.program));
+        let value = wide(VALUE);
+        // SAFETY: both strings are NUL-terminated.
+        unsafe {
+            match self.previous {
+                None => {
+                    RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, path.as_ptr(), value.as_ptr());
+                }
+                Some(previous) => {
+                    RegSetKeyValueW(
+                        HKEY_LOCAL_MACHINE,
+                        path.as_ptr(),
+                        value.as_ptr(),
+                        REG_DWORD,
+                        (&previous as *const u32).cast(),
+                        4,
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Turns heap tracing on for new starts of `program` (like `app.exe`).
-/// Returns false when it was already on, so it is not ours to remove.
-pub fn mark(program: &str) -> Result<bool, String> {
+/// Returns None when it was already on, so there is nothing to undo.
+pub fn mark(program: &str) -> Result<Option<Mark>, String> {
     check_name(program)?;
     let path = wide(&format!(r"{IFEO}\{program}"));
     let value = wide(VALUE);
@@ -43,6 +79,7 @@ pub fn mark(program: &str) -> Result<bool, String> {
         ));
     }
     let mut current: u32 = 0;
+    let mut kind = 0u32;
     let mut size = 4u32;
     // SAFETY: `current` has room for the 4 bytes of a DWORD.
     let read = unsafe {
@@ -50,15 +87,39 @@ pub fn mark(program: &str) -> Result<bool, String> {
             key,
             value.as_ptr(),
             std::ptr::null(),
-            std::ptr::null_mut(),
+            &mut kind,
             (&mut current as *mut u32).cast(),
             &mut size,
         )
     };
-    let result = if read == ERROR_SUCCESS && current & 1 != 0 {
-        Ok(false)
+    // Anything but a missing value or a DWORD is left alone.
+    let previous = match read {
+        ERROR_SUCCESS if kind == REG_DWORD && size == 4 => Ok(Some(current)),
+        ERROR_FILE_NOT_FOUND => Ok(None),
+        _ => Err(format!(
+            "{program} already has heap tracing settings pdbtop does not know"
+        )),
+    };
+    let result = match previous {
+        Err(error) => Err(error),
+        Ok(previous) => set(key, &value, program, previous),
+    };
+    // SAFETY: `key` was opened above.
+    unsafe { RegCloseKey(key) };
+    result
+}
+
+/// Sets the heap tracing bit on top of `previous`.
+fn set(
+    key: HKEY,
+    value: &[u16],
+    program: &str,
+    previous: Option<u32>,
+) -> Result<Option<Mark>, String> {
+    if previous.is_some_and(|flags| flags & 1 != 0) {
+        Ok(None)
     } else {
-        let on = current | 1;
+        let on = previous.unwrap_or(0) | 1;
         // SAFETY: the data pointer and size describe `on`.
         let status = unsafe {
             RegSetValueExW(
@@ -71,27 +132,16 @@ pub fn mark(program: &str) -> Result<bool, String> {
             )
         };
         if status == ERROR_SUCCESS {
-            Ok(true)
+            Ok(Some(Mark {
+                program: program.to_string(),
+                previous,
+            }))
         } else {
             Err(format!(
                 "could not turn on heap tracing for {program} (error {status})"
             ))
         }
-    };
-    // SAFETY: `key` was opened above.
-    unsafe { RegCloseKey(key) };
-    result
-}
-
-/// Removes the value set by `mark`.
-pub fn unmark(program: &str) {
-    if check_name(program).is_err() {
-        return;
     }
-    let path = wide(&format!(r"{IFEO}\{program}"));
-    let value = wide(VALUE);
-    // SAFETY: both strings are NUL-terminated.
-    unsafe { RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, path.as_ptr(), value.as_ptr()) };
 }
 
 /// Only a plain program file name, so nothing outside its own key is touched.
@@ -131,10 +181,12 @@ mod tests {
     #[ignore]
     fn marking_is_undone_and_never_takes_over_an_existing_mark() {
         let program = "pdbtop-ci-check.exe";
-        assert_eq!(mark(program), Ok(true));
-        assert_eq!(mark(program), Ok(false));
-        unmark(program);
-        assert_eq!(mark(program), Ok(true));
-        unmark(program);
+        let mark = mark(program).unwrap().expect("a new mark");
+        assert_eq!(super::mark(program), Ok(None));
+        mark.undo();
+        let again = super::mark(program)
+            .unwrap()
+            .expect("a new mark after undo");
+        again.undo();
     }
 }
