@@ -184,7 +184,15 @@ pdbtop --tui --name myapp --heap    also show which call stacks hold heap memory
 pdbtop --name myapp --seconds 10    sample for 10 seconds, print a text report
 pdbtop --name myapp --seconds 60 --save run.pdbtop    record without a window, look later
 pdbtop --open run.pdbtop    open a saved recording
+pdbtop --name myapp --next-start    wait for myapp.exe to start, record everything
 ```
+
+To record a program from its very first moment, start pdbtop before it.
+In the window, type the program's name in the process filter and click
+"Wait for myapp.exe to start"; from the command line, add `--next-start`.
+When the program starts, pdbtop picks it and records its CPU, heap memory
+and waits from then on. This also records the heap on Windows 10 versions
+that do not pass heap recording on to a program that is already running.
 
 Started from a terminal, pdbtop runs in that terminal, which waits for it
 and shows its report or error. Started with a double click, it opens only
