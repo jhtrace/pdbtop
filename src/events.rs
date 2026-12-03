@@ -71,6 +71,12 @@ pub enum HeapEvent {
     Destroy {
         heap: u64,
     },
+    /// The first `size` bytes of the block at `address` were given back;
+    /// 0 means all of it. Only from VirtualFree.
+    Decommit {
+        address: u64,
+        size: u64,
+    },
 }
 
 pub const HEAP_ALLOC_OPCODE: u8 = 33;
@@ -141,9 +147,8 @@ pub fn parse_virtual_event(
             address,
             size,
         },
-        VIRTUAL_FREE_OPCODE if flags & (MEM_DECOMMIT | MEM_RELEASE) != 0 => {
-            HeapEvent::Free { heap: 0, address }
-        }
+        VIRTUAL_FREE_OPCODE if flags & MEM_RELEASE != 0 => HeapEvent::Free { heap: 0, address },
+        VIRTUAL_FREE_OPCODE if flags & MEM_DECOMMIT != 0 => HeapEvent::Decommit { address, size },
         _ => return None,
     };
     Some((pid, event))
@@ -286,6 +291,17 @@ mod tests {
         ));
         let reserve = event(0x10000, 0x4000, 42, 0x2000);
         assert!(parse_virtual_event(VIRTUAL_ALLOC_OPCODE, &reserve, 8).is_none());
+        let decommit = event(0x10000, 0x1000, 42, MEM_DECOMMIT);
+        assert!(matches!(
+            parse_virtual_event(VIRTUAL_FREE_OPCODE, &decommit, 8),
+            Some((
+                42,
+                HeapEvent::Decommit {
+                    address: 0x10000,
+                    size: 0x1000
+                }
+            ))
+        ));
         let release = event(0x10000, 0, 42, MEM_RELEASE);
         assert!(matches!(
             parse_virtual_event(VIRTUAL_FREE_OPCODE, &release, 8),

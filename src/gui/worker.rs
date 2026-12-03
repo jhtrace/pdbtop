@@ -307,7 +307,6 @@ pub fn spawn(
             heap_protected: false,
             waiting: None,
             heap_trend: HeapTrend::default(),
-            trend_second: 0,
             folder_files: Arc::default(),
             names: HashMap::new(),
             thread_names: HashMap::new(),
@@ -446,9 +445,6 @@ struct Worker {
     waiting: Option<(String, Vec<u32>)>,
     /// What each heap row held over time, to see which keep growing.
     heap_trend: HeapTrend,
-    /// The second last added to `heap_trend`, so a refresh after a click
-    /// does not add another point.
-    trend_second: usize,
     /// Files counted in each folder, filled in by a thread of its own so
     /// that a big folder does not hold up the window.
     folder_files: Arc<Mutex<FolderFiles>>,
@@ -832,11 +828,7 @@ impl Worker {
                     name: None,
                 };
                 let mut rows = build_heap_report(snapshot, &recorded, system);
-                let second = self.window.next_second();
-                if second != self.trend_second {
-                    self.trend_second = second;
-                    self.heap_trend.record(&rows);
-                }
+                self.heap_trend.record(self.window.next_second(), &rows);
                 self.heap_trend.fill_growth(&mut rows);
                 if self.state.heap_by_growth {
                     rows.sort_by_key(|row| (Reverse(row.growth), Reverse(row.live_bytes)));

@@ -129,6 +129,7 @@ impl HeapLedger {
                 self.add(pid, heap, new_address, new_size, frames);
             }
             HeapEvent::Free { address, .. } => self.remove(pid, address),
+            HeapEvent::Decommit { address, size } => self.decommit(pid, address, size),
             HeapEvent::Destroy { heap } => {
                 let gone: Vec<u64> = self
                     .live
@@ -199,6 +200,27 @@ impl HeapLedger {
         if let Some(block) = self.live.get_mut(&(pid, address)) {
             block.stack = new;
         }
+    }
+
+    /// Gives back the start of a block; the rest stays held by the same
+    /// call stack. A decommit that does not start at a block is not seen.
+    fn decommit(&mut self, pid: u32, address: u64, size: u64) {
+        let Some(block) = self.live.get(&(pid, address)) else {
+            return;
+        };
+        if size == 0 || size >= block.size {
+            self.remove(pid, address);
+            return;
+        }
+        let Some(block) = self.live.remove(&(pid, address)) else {
+            return;
+        };
+        self.stacks[block.stack].live_bytes -= size;
+        let rest = Block {
+            size: block.size - size,
+            ..block
+        };
+        self.live.insert((pid, address + size), rest);
     }
 
     fn remove(&mut self, pid: u32, address: u64) {
@@ -500,8 +522,9 @@ pub fn heap_call_paths(
 pub const GROWTH_SECONDS: usize = 60;
 /// How far back the trend of each row goes.
 pub const TREND_SECONDS: usize = 600;
-/// Rows followed over time, the ones holding the most first, so that a
-/// program with countless small call sites cannot make this grow forever.
+/// Rows followed over time: the ones holding the most right now, so that
+/// a program with countless small call sites cannot make this grow
+/// forever, and a leak that comes to hold a lot always gets in.
 const MAX_TREND_ROWS: usize = 2000;
 
 type RowId = (u32, String, String, bool);
@@ -515,80 +538,108 @@ fn row_id(row: &HeapRow) -> RowId {
     )
 }
 
+/// Bytes held at the given seconds, oldest first. Seconds can be
+/// missing, for example while the window only measured; a value holds
+/// until the next one.
+#[derive(Default)]
+struct History(VecDeque<(usize, u64)>);
+
+impl History {
+    fn push(&mut self, second: usize, bytes: u64) {
+        while self
+            .0
+            .front()
+            .is_some_and(|(at, _)| at + TREND_SECONDS <= second)
+        {
+            self.0.pop_front();
+        }
+        self.0.push_back((second, bytes));
+    }
+
+    /// What was held at `second`; nothing before the first point.
+    fn at(&self, second: usize) -> u64 {
+        self.0
+            .iter()
+            .rev()
+            .find(|(at, _)| *at <= second)
+            .map_or(0, |(_, bytes)| *bytes)
+    }
+
+    fn growth(&self, now: usize) -> i64 {
+        let then = now
+            .checked_sub(GROWTH_SECONDS)
+            .map_or(0, |second| self.at(second));
+        self.at(now) as i64 - then as i64
+    }
+}
+
 /// What each memory row held, one point a second, to tell memory that
 /// keeps growing from memory that was taken once.
 #[derive(Default)]
 pub struct HeapTrend {
-    rows: HashMap<RowId, VecDeque<u64>>,
-    total: VecDeque<u64>,
+    rows: HashMap<RowId, History>,
+    total: History,
+    /// The last second recorded.
+    now: Option<usize>,
 }
 
 impl HeapTrend {
-    /// Adds one second: what each row holds now. Rows not in `rows` hold
-    /// nothing now.
-    pub fn record(&mut self, rows: &[HeapRow]) {
-        let mut now: HashMap<RowId, u64> = HashMap::new();
-        for row in rows {
+    /// Adds what each row holds at `second`. Asking again for the same
+    /// second does nothing.
+    pub fn record(&mut self, second: usize, rows: &[HeapRow]) {
+        if self.now == Some(second) {
+            return;
+        }
+        self.now = Some(second);
+        let mut largest: Vec<&HeapRow> = rows.iter().collect();
+        largest.sort_by_key(|row| Reverse(row.live_bytes));
+        largest.truncate(MAX_TREND_ROWS);
+        let mut kept = HashMap::new();
+        for row in largest {
             let id = row_id(row);
-            if self.rows.contains_key(&id) || self.rows.len() < MAX_TREND_ROWS {
-                self.rows.entry(id.clone()).or_default();
-                now.insert(id, row.live_bytes);
-            }
+            let mut history = self.rows.remove(&id).unwrap_or_default();
+            history.push(second, row.live_bytes);
+            kept.insert(id, history);
         }
-        for (id, history) in &mut self.rows {
-            push_point(history, now.get(id).copied().unwrap_or(0));
-        }
-        // A row that held nothing for the whole trend is gone for good.
-        self.rows
-            .retain(|_, history| history.iter().any(|&bytes| bytes > 0));
-        push_point(&mut self.total, rows.iter().map(|row| row.live_bytes).sum());
+        self.rows = kept;
+        self.total
+            .push(second, rows.iter().map(|row| row.live_bytes).sum());
     }
 
     /// Fills in how much each row grew over the last GROWTH_SECONDS.
     pub fn fill_growth(&self, rows: &mut [HeapRow]) {
+        let now = self.now.unwrap_or(0);
         for row in rows {
-            row.growth = self.rows.get(&row_id(row)).map_or(0, growth);
+            row.growth = self
+                .rows
+                .get(&row_id(row))
+                .map_or(0, |history| history.growth(now));
         }
     }
 
     /// How much all rows together grew over the last GROWTH_SECONDS.
     pub fn total_growth(&self) -> i64 {
-        growth(&self.total)
+        self.total.growth(self.now.unwrap_or(0))
     }
 
-    /// What the row held over the trend, oldest first, in at most
-    /// `points` points (each the largest of its stretch).
+    /// What the row held over the last TREND_SECONDS, oldest first, as
+    /// `points` evenly spaced values. Empty before there is a history.
     pub fn trend(&self, row: &HeapRow, points: usize) -> Vec<f32> {
-        let Some(history) = self.rows.get(&row_id(row)) else {
+        let (Some(history), Some(now)) = (self.rows.get(&row_id(row)), self.now) else {
             return Vec::new();
         };
-        let per_point = history.len().div_ceil(points.max(1)).max(1);
-        let history: Vec<u64> = history.iter().copied().collect();
-        history
-            .chunks(per_point)
-            .map(|chunk| chunk.iter().copied().max().unwrap_or(0) as f32)
+        let Some(&(first, _)) = history.0.front() else {
+            return Vec::new();
+        };
+        let span = (now - first).max(1);
+        let points = points.max(2);
+        (0..points)
+            .map(|index| {
+                let second = first + span * index / (points - 1);
+                history.at(second) as f32
+            })
             .collect()
     }
-}
-
-fn push_point(history: &mut VecDeque<u64>, bytes: u64) {
-    if history.len() == TREND_SECONDS {
-        history.pop_front();
-    }
-    history.push_back(bytes);
-}
-
-/// Last point minus the one GROWTH_SECONDS before it. Before a row was
-/// first seen it held nothing.
-fn growth(history: &VecDeque<u64>) -> i64 {
-    let Some(&now) = history.back() else {
-        return 0;
-    };
-    let then = history
-        .len()
-        .checked_sub(GROWTH_SECONDS + 1)
-        .map_or(0, |index| history[index]);
-    now as i64 - then as i64
 }
 
 #[cfg(test)]
@@ -803,9 +854,9 @@ mod tests {
     #[test]
     fn a_leak_keeps_growing_and_a_cache_filled_once_does_not() {
         let mut trend = HeapTrend::default();
-        for second in 0..(2 * GROWTH_SECONDS as u64) {
-            let rows = [held("Leak", 100 * (second + 1)), held("Cache", 5000)];
-            trend.record(&rows);
+        for second in 0..120 {
+            let leak = 100 * (second as u64 + 1);
+            trend.record(second, &[held("Leak", leak), held("Cache", 5000)]);
         }
         let mut rows = [held("Leak", 12_000), held("Cache", 5000), held("New", 0)];
         trend.fill_growth(&mut rows);
@@ -814,20 +865,70 @@ mod tests {
         assert_eq!(rows[1].growth, 0);
         assert_eq!(rows[2].growth, 0);
         assert_eq!(trend.total_growth(), 6000);
-        assert_eq!(
-            trend.trend(&rows[0], 4),
-            vec![3000.0, 6000.0, 9000.0, 12_000.0]
-        );
+        let line = trend.trend(&rows[0], 3);
+        assert_eq!(line.first(), Some(&100.0));
+        assert_eq!(line.last(), Some(&12_000.0));
     }
 
     #[test]
     fn memory_taken_after_recording_started_counts_as_growth() {
         let mut trend = HeapTrend::default();
-        for _ in 0..10 {
-            trend.record(&[held("Load", 800)]);
+        for second in 0..10 {
+            trend.record(second, &[held("Load", 800)]);
         }
         let mut rows = [held("Load", 800)];
         trend.fill_growth(&mut rows);
         assert_eq!(rows[0].growth, 800);
+    }
+
+    /// While the window only measures, seconds are skipped; growth still
+    /// compares with a minute before.
+    #[test]
+    fn growth_spans_seconds_that_were_not_recorded() {
+        let mut trend = HeapTrend::default();
+        trend.record(0, &[held("Leak", 1000)]);
+        trend.record(30, &[held("Leak", 2000)]);
+        trend.record(300, &[held("Leak", 9000)]);
+        let mut rows = [held("Leak", 9000)];
+        trend.fill_growth(&mut rows);
+        assert_eq!(rows[0].growth, 7000);
+    }
+
+    #[test]
+    fn a_new_large_row_gets_a_trend_even_when_many_rows_are_followed() {
+        let mut trend = HeapTrend::default();
+        let small: Vec<HeapRow> = (0..MAX_TREND_ROWS)
+            .map(|index| held(&format!("Small{index}"), 10))
+            .collect();
+        trend.record(0, &small);
+        let mut rows = small.clone();
+        rows.push(held("Leak", 1_000_000));
+        trend.record(1, &rows);
+        let mut leak = [held("Leak", 1_000_000)];
+        trend.fill_growth(&mut leak);
+        assert_eq!(leak[0].growth, 1_000_000);
+    }
+
+    #[test]
+    fn decommitting_the_start_of_a_block_keeps_the_rest() {
+        let mut ledger = HeapLedger::default();
+        let alloc = HeapEvent::Alloc {
+            heap: 0,
+            address: 0x10000,
+            size: 0x10000,
+        };
+        ledger.apply(1, alloc, vec![0x2000]);
+        let start = HeapEvent::Decommit {
+            address: 0x10000,
+            size: 0x1000,
+        };
+        ledger.apply(1, start, Vec::new());
+        assert_eq!(ledger.snapshot().stacks[0].live_bytes, 0xf000);
+        let rest = HeapEvent::Decommit {
+            address: 0x11000,
+            size: 0,
+        };
+        ledger.apply(1, rest, Vec::new());
+        assert_eq!(ledger.snapshot().stacks[0].live_bytes, 0);
     }
 }
