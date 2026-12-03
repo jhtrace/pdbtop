@@ -9,6 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::mem;
 
 use crate::events::{Sample, StackWalk};
+use crate::own::own_frame;
 
 /// Addresses at or above this are kernel addresses on x64 Windows.
 const KERNEL_START: u64 = 0xFFFF_8000_0000_0000;
@@ -428,17 +429,11 @@ pub struct Report {
     pub seconds: usize,
 }
 
-/// The innermost frame in user code, or None if the sample never left
-/// the kernel. We blame user code because that is what the user can change.
-fn user_leaf(frames: &[u64]) -> Option<u64> {
-    frames.iter().copied().find(|address| !is_kernel(*address))
-}
-
-fn locate_leaf(pid: u32, frames: &[u64], resolver: &mut dyn Resolver) -> Location {
-    match user_leaf(frames) {
-        Some(address) => resolver.locate(pid, address),
-        None => Location::kernel(),
-    }
+/// The frame a sample is counted under: the program's own code that was
+/// running or had called into Windows (see `own`), or None if the sample
+/// never left the kernel.
+fn leaf(pid: u32, frames: &[u64], resolver: &mut dyn Resolver) -> Option<u64> {
+    own_frame(pid, frames, resolver).map(|index| frames[index])
 }
 
 fn percent(part: u64, whole: u64) -> f64 {
@@ -460,7 +455,8 @@ pub fn build_report(window: &Window, filter: &Filter, resolver: &mut dyn Resolve
             continue;
         }
         *process_samples.entry(pid).or_default() += count;
-        *leaf_samples.entry((pid, user_leaf(frames))).or_default() += count;
+        let leaf = leaf(pid, frames, resolver);
+        *leaf_samples.entry((pid, leaf)).or_default() += count;
     }
 
     // Group addresses into functions, and remember which line was hottest.
@@ -527,6 +523,9 @@ pub fn build_report(window: &Window, filter: &Filter, resolver: &mut dyn Resolve
 pub struct CallPath {
     pub samples: u64,
     pub frames: Vec<Location>,
+    /// The Windows or runtime functions the first frame was inside,
+    /// innermost first. Empty when the program's own code was running.
+    pub inside: Vec<Location>,
 }
 
 /// The most common call stacks that ended in `row`'s function.
@@ -538,32 +537,44 @@ pub fn call_paths(
 ) -> Vec<CallPath> {
     const MAX_FRAMES: usize = 40;
 
-    let mut paths: HashMap<Vec<u64>, u64> = HashMap::new();
+    // Stacks by their user-mode frames, and how many of those frames are
+    // Windows code inside the row's function.
+    let mut paths: HashMap<(Vec<u64>, usize), u64> = HashMap::new();
     for (pid, frames, count) in window.stacks() {
         if pid != row.pid {
             continue;
         }
-        let leaf = locate_leaf(pid, frames, resolver);
+        let own = own_frame(pid, frames, resolver);
+        let leaf = match own {
+            Some(index) => resolver.locate(pid, frames[index]),
+            None => Location::kernel(),
+        };
         if leaf.module != row.module || leaf.function != row.function {
             continue;
         }
-        let user_frames: Vec<u64> = frames
-            .iter()
-            .copied()
-            .filter(|address| !is_kernel(*address))
-            .take(MAX_FRAMES)
-            .collect();
-        *paths.entry(user_frames).or_default() += count;
+        let user = |frames: &[u64]| -> Vec<u64> {
+            frames.iter().copied().filter(|a| !is_kernel(*a)).collect()
+        };
+        let own = own.unwrap_or(frames.len());
+        let mut addresses = user(&frames[..own]);
+        let inside = addresses.len();
+        addresses.extend(user(&frames[own..]).into_iter().take(MAX_FRAMES));
+        *paths.entry((addresses, inside)).or_default() += count;
     }
 
     // Different addresses can resolve to the same functions and lines, so
-    // merge again after symbolizing.
-    let mut merged: HashMap<Vec<(String, String, u32)>, CallPath> = HashMap::new();
-    for (addresses, count) in paths {
-        let frames: Vec<Location> = addresses
+    // merge again after symbolizing. The Windows function called is part
+    // of the key: reading a file and taking a lock are different paths.
+    // (function, file, line) of each frame, and the Windows function called.
+    type Key = (Vec<(String, String, u32)>, String);
+    let mut merged: HashMap<Key, CallPath> = HashMap::new();
+    for ((addresses, inside), count) in paths {
+        let mut frames: Vec<Location> = addresses
             .iter()
             .map(|address| resolver.locate(row.pid, *address))
             .collect();
+        let inside: Vec<Location> = frames.drain(..inside).collect();
+        let called = inside.last().map_or(String::new(), |l| l.function.clone());
         let key = frames
             .iter()
             .map(|f| {
@@ -575,8 +586,12 @@ pub fn call_paths(
             })
             .collect();
         merged
-            .entry(key)
-            .or_insert(CallPath { samples: 0, frames })
+            .entry((key, called))
+            .or_insert(CallPath {
+                samples: 0,
+                frames,
+                inside,
+            })
             .samples += count;
     }
 
@@ -595,6 +610,14 @@ mod tests {
 
     impl Resolver for FakeResolver {
         fn locate(&mut self, _pid: u32, address: u64) -> Location {
+            if (0x5000..0x6000).contains(&address) {
+                return Location {
+                    function: "NtReadFile".to_string(),
+                    module: "ntdll.dll".to_string(),
+                    file: None,
+                    line: 0,
+                };
+            }
             let (function, line) = if (0x1000..0x2000).contains(&address) {
                 ("hot", if address == 0x1010 { 12 } else { 10 })
             } else {
@@ -690,6 +713,23 @@ mod tests {
         assert_eq!(top.line, 12);
         assert_eq!(top.total_percent, 30.0);
         assert_eq!(top.process_percent, 60.0);
+    }
+
+    #[test]
+    fn time_in_windows_is_charged_to_the_code_that_called_it() {
+        let mut recorder = Recorder::default();
+        recorder.add_sample(sample(1));
+        recorder.add_stack(stack(1, 7, 1, &[0xFFFF_F800_0000_1000, 0x5000, 0x1000]));
+        let mut window = Window::new(Period::All);
+        window.push(recorder.take_tick());
+
+        let report = build_report(&window, &Filter::default(), &mut FakeResolver);
+        assert_eq!(report.rows.len(), 1);
+        assert_eq!(report.rows[0].function, "hot");
+
+        let paths = call_paths(&window, &report.rows[0], &mut FakeResolver, 5);
+        assert_eq!(paths[0].frames[0].function, "hot");
+        assert_eq!(paths[0].inside[0].function, "NtReadFile");
     }
 
     #[test]

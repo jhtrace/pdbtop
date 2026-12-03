@@ -116,9 +116,14 @@ The columns:
 - `PROC%` share of the CPU time this process used.
 - `SOURCE` the line inside the function that got the most samples.
 
-Time spent in the kernel (system calls, page faults) is counted against the
-user function that made the call, because that is the code you can change.
-Samples that never reached user code show as `[kernel]`.
+Every row is a function of your own program. Time spent in Windows and
+runtime code (`ntdll.dll`, `KernelBase.dll`, the C runtime, the kernel) is
+counted against the function of yours that called it, because that is the
+code you can change. Its call stacks then start with a line such as
+`in ReadFile (KernelBase.dll)`, so you can still see what it was doing.
+Your code is the code with source lines outside the Windows SDK and the
+Visual C++ runtime; without your PDBs it is the first module that is not
+part of Windows. Samples that never reached user code show as `[kernel]`.
 
 Keys in the terminal view: arrows to move, Enter for call stacks and source, Esc to go back,
 `m` to switch between CPU and memory (with `--heap`), `p` to pause, `q` to quit.

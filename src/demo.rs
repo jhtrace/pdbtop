@@ -37,6 +37,8 @@ const SYSTEM_FUNCTIONS: &[(u64, &str, &str)] = &[
     (0xB000, "SleepConditionVariableSRW", "KernelBase.dll"),
     (0xB800, "WakeConditionVariable", "KernelBase.dll"),
     (0xC000, "WriteFile", "KernelBase.dll"),
+    (0xC800, "ReadFile", "KernelBase.dll"),
+    (0x9800, "NtReadFile", "ntdll.dll"),
 ];
 
 const KERNEL: u64 = 0xFFFF_F800_0000_1000;
@@ -193,6 +195,8 @@ impl System for DemoSystem {
             (&[0x2010, 0x4001, 0x5000], 250),
             (&[0x4005, 0x5000], 120),
             (&[KERNEL, 0x4002, 0x5000], 80),
+            // Reading the files: time inside Windows, counted under ScanFile.
+            (&[KERNEL, 0x9800, 0xC800, 0x4004, 0x5000], 140),
         ];
 
         let mut tick = Tick::default();

@@ -1349,6 +1349,16 @@ impl App {
                         );
                         ui.label(RichText::new(&path.amount).color(TEXT_DIM));
                     });
+                    if let Some(inside) = &path.inside {
+                        ui.horizontal(|ui| {
+                            ui.add_space(24.0);
+                            ui.label(RichText::new(inside).color(TEXT_DIM).italics())
+                                .on_hover_text(
+                                    "Windows or runtime code that your function called. \
+                                     Its time is counted under your function.",
+                                );
+                        });
+                    }
                     for frame in &path.frames {
                         let selected = model.frame.as_ref() == Some(frame);
                         if frame_row(ui, frame, selected).clicked() {
