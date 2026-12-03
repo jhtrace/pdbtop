@@ -72,15 +72,21 @@ mod gpu {
                 };
                 let rank = |adapter: &Adapter| {
                     let info = adapter.get_info();
+                    // OpenGL adapters carry no PCI vendor id in wgpu, so the
+                    // driver's own strings are checked too ("SVGA3D").
+                    let text = format!("{} {} {}", info.name, info.driver, info.driver_info)
+                        .to_lowercase();
+                    let vmware =
+                        info.vendor == VMWARE || text.contains("vmware") || text.contains("svga");
                     let gpu = matches!(
                         info.device_type,
                         DeviceType::DiscreteGpu | DeviceType::IntegratedGpu
                     );
                     match info.backend {
-                        Backend::Dx12 if gpu && info.vendor != VMWARE => 0,
+                        Backend::Dx12 if gpu && !vmware => 0,
                         Backend::Dx12 if info.device_type == DeviceType::Cpu => 1,
                         Backend::Dx12 | Backend::Vulkan => 2,
-                        _ if info.vendor == VMWARE => 9,
+                        _ if vmware => 9,
                         _ => 3,
                     }
                 };
