@@ -6,7 +6,7 @@
 //! pdbtop started are not known and their frees are ignored.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use crate::events::{HeapEvent, StackWalk};
 use crate::own::{is_system_module, is_user_code};
@@ -306,6 +306,8 @@ pub struct HeapRow {
     pub live_bytes: u64,
     pub live_blocks: u64,
     pub allocations: u64,
+    /// Bytes held now minus GROWTH_SECONDS ago (see `HeapTrend`).
+    pub growth: i64,
 }
 
 /// The code that asked for the memory: the first frame of the program's
@@ -380,6 +382,7 @@ pub fn build_heap_report(
             live_bytes: 0,
             live_blocks: 0,
             allocations: 0,
+            growth: 0,
         });
         row.live_bytes += stack.live_bytes;
         row.live_blocks += stack.live_blocks;
@@ -451,6 +454,98 @@ pub fn heap_call_paths(
     paths.sort_by_key(|path| Reverse(path.samples));
     paths.truncate(limit);
     paths
+}
+
+/// Growth is measured over this many seconds: memory a function keeps
+/// taking without giving it back (a leak) grows minute after minute,
+/// memory taken once does not.
+pub const GROWTH_SECONDS: usize = 60;
+/// How far back the trend of each row goes.
+pub const TREND_SECONDS: usize = 600;
+/// Rows followed over time, the ones holding the most first, so that a
+/// program with countless small call sites cannot make this grow forever.
+const MAX_TREND_ROWS: usize = 2000;
+
+type RowId = (u32, String, String);
+
+fn row_id(row: &HeapRow) -> RowId {
+    (row.pid, row.module.clone(), row.function.clone())
+}
+
+/// What each memory row held, one point a second, to tell memory that
+/// keeps growing from memory that was taken once.
+#[derive(Default)]
+pub struct HeapTrend {
+    rows: HashMap<RowId, VecDeque<u64>>,
+    total: VecDeque<u64>,
+}
+
+impl HeapTrend {
+    /// Adds one second: what each row holds now. Rows not in `rows` hold
+    /// nothing now.
+    pub fn record(&mut self, rows: &[HeapRow]) {
+        let mut now: HashMap<RowId, u64> = HashMap::new();
+        for row in rows {
+            let id = row_id(row);
+            if self.rows.contains_key(&id) || self.rows.len() < MAX_TREND_ROWS {
+                self.rows.entry(id.clone()).or_default();
+                now.insert(id, row.live_bytes);
+            }
+        }
+        for (id, history) in &mut self.rows {
+            push_point(history, now.get(id).copied().unwrap_or(0));
+        }
+        // A row that held nothing for the whole trend is gone for good.
+        self.rows
+            .retain(|_, history| history.iter().any(|&bytes| bytes > 0));
+        push_point(&mut self.total, rows.iter().map(|row| row.live_bytes).sum());
+    }
+
+    /// Fills in how much each row grew over the last GROWTH_SECONDS.
+    pub fn fill_growth(&self, rows: &mut [HeapRow]) {
+        for row in rows {
+            row.growth = self.rows.get(&row_id(row)).map_or(0, growth);
+        }
+    }
+
+    /// How much all rows together grew over the last GROWTH_SECONDS.
+    pub fn total_growth(&self) -> i64 {
+        growth(&self.total)
+    }
+
+    /// What the row held over the trend, oldest first, in at most
+    /// `points` points (each the largest of its stretch).
+    pub fn trend(&self, row: &HeapRow, points: usize) -> Vec<f32> {
+        let Some(history) = self.rows.get(&row_id(row)) else {
+            return Vec::new();
+        };
+        let per_point = history.len().div_ceil(points.max(1)).max(1);
+        let history: Vec<u64> = history.iter().copied().collect();
+        history
+            .chunks(per_point)
+            .map(|chunk| chunk.iter().copied().max().unwrap_or(0) as f32)
+            .collect()
+    }
+}
+
+fn push_point(history: &mut VecDeque<u64>, bytes: u64) {
+    if history.len() == TREND_SECONDS {
+        history.pop_front();
+    }
+    history.push_back(bytes);
+}
+
+/// Last point minus the one GROWTH_SECONDS before it. Before a row was
+/// first seen it held nothing.
+fn growth(history: &VecDeque<u64>) -> i64 {
+    let Some(&now) = history.back() else {
+        return 0;
+    };
+    let then = history
+        .len()
+        .checked_sub(GROWTH_SECONDS + 1)
+        .map_or(0, |index| history[index]);
+    now as i64 - then as i64
 }
 
 #[cfg(test)]
@@ -643,5 +738,52 @@ mod tests {
         assert!(is_allocator(&location("_malloc_base")));
         assert!(!is_allocator(&location("Cache::Add")));
         assert!(!is_allocator(&location("freelist_push")));
+    }
+
+    fn held(function: &str, bytes: u64) -> HeapRow {
+        HeapRow {
+            pid: 1,
+            process: "app.exe".to_string(),
+            function: function.to_string(),
+            module: "app.exe".to_string(),
+            address: 0,
+            file: None,
+            line: 0,
+            live_bytes: bytes,
+            live_blocks: 1,
+            allocations: 1,
+            growth: 0,
+        }
+    }
+
+    #[test]
+    fn a_leak_keeps_growing_and_a_cache_filled_once_does_not() {
+        let mut trend = HeapTrend::default();
+        for second in 0..(2 * GROWTH_SECONDS as u64) {
+            let rows = [held("Leak", 100 * (second + 1)), held("Cache", 5000)];
+            trend.record(&rows);
+        }
+        let mut rows = [held("Leak", 12_000), held("Cache", 5000), held("New", 0)];
+        trend.fill_growth(&mut rows);
+        // 12 000 bytes now, 6000 a minute ago.
+        assert_eq!(rows[0].growth, 6000);
+        assert_eq!(rows[1].growth, 0);
+        assert_eq!(rows[2].growth, 0);
+        assert_eq!(trend.total_growth(), 6000);
+        assert_eq!(
+            trend.trend(&rows[0], 4),
+            vec![3000.0, 6000.0, 9000.0, 12_000.0]
+        );
+    }
+
+    #[test]
+    fn memory_taken_after_recording_started_counts_as_growth() {
+        let mut trend = HeapTrend::default();
+        for _ in 0..10 {
+            trend.record(&[held("Load", 800)]);
+        }
+        let mut rows = [held("Load", 800)];
+        trend.fill_growth(&mut rows);
+        assert_eq!(rows[0].growth, 800);
     }
 }

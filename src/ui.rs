@@ -854,6 +854,15 @@ pub fn byte_size(bytes: u64) -> String {
     }
 }
 
+/// A change in bytes with its sign: "+1.2 MB", "-300.0 KB", "0 B".
+pub fn byte_change(bytes: i64) -> String {
+    match bytes {
+        1.. => format!("+{}", byte_size(bytes as u64)),
+        0 => "0 B".to_string(),
+        _ => format!("-{}", byte_size(bytes.unsigned_abs())),
+    }
+}
+
 /// Shortens text to `width` characters for the plain text table.
 fn cut(text: &str, width: usize) -> String {
     if text.chars().count() <= width {

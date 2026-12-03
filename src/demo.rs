@@ -63,6 +63,8 @@ pub struct DemoSystem {
     second: u64,
     heap: Option<HeapLedger>,
     next_address: u64,
+    /// Blocks the parser still holds, oldest first.
+    parser_blocks: std::collections::VecDeque<u64>,
     waits: bool,
 }
 
@@ -79,11 +81,13 @@ impl DemoSystem {
             second: 0,
             heap: heap.then(HeapLedger::default),
             next_address: 0x1_0000_0000,
+            parser_blocks: Default::default(),
             waits: false,
         }
     }
 
-    /// The cache keeps everything (a slow leak); the parser frees half.
+    /// The cache keeps everything (a slow leak); the parser holds on to at
+    /// most its last 400 blocks, so it stops growing.
     fn allocate(&mut self) {
         let Some(ledger) = &mut self.heap else {
             return;
@@ -102,8 +106,17 @@ impl DemoSystem {
                 size,
             };
             ledger.apply(DEMO_PID, event, frames);
-            if index % 4 != 0 && index % 2 == 0 {
-                ledger.apply(DEMO_PID, HeapEvent::Free { heap: 1, address }, Vec::new());
+            if index % 4 != 0 {
+                self.parser_blocks.push_back(address);
+            }
+            if self.parser_blocks.len() > 400
+                && let Some(oldest) = self.parser_blocks.pop_front()
+            {
+                let free = HeapEvent::Free {
+                    heap: 1,
+                    address: oldest,
+                };
+                ledger.apply(DEMO_PID, free, Vec::new());
             }
         }
     }
