@@ -182,6 +182,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_secs(4));
         let events = system.heap_snapshot().unwrap().events;
         let _ = child.kill();
+        let _ = child.wait();
         assert!(
             events > 0,
             "no heap events after starting heap recording late"
