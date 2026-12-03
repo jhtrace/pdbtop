@@ -142,6 +142,29 @@ jobs:
           Stop-Process -Id $window.Id
           Stop-Process -Id $busy.Id -ErrorAction SilentlyContinue
 
+      - name: Heap recording started after CPU sampling, like the window does
+        shell: pwsh
+        run: |
+          $env:BUSY_EXE = (Resolve-Path tests\busy\busy.exe).Path
+          cargo test --release heap_recording_started_later -- --ignored --nocapture
+
+      - name: Heap events from Notepad while typing in it
+        shell: pwsh
+        run: |
+          $notepad = Start-Process -FilePath notepad.exe -PassThru
+          Start-Sleep -Seconds 3
+          $report = Start-Process -FilePath .\target\release\pdbtop.exe -ArgumentList "--pid", "$($notepad.Id)", "--heap", "--seconds", "10", "--top", "5" -RedirectStandardOutput heap-notepad.txt -PassThru
+          Start-Sleep -Seconds 3
+          $shell = New-Object -ComObject WScript.Shell
+          for ($i = 0; $i -lt 12; $i++) {
+            $null = $shell.AppActivate($notepad.Id)
+            $shell.SendKeys("hello pdbtop {ENTER}")
+            Start-Sleep -Milliseconds 400
+          }
+          $report.WaitForExit()
+          Get-Content heap-notepad.txt
+          Stop-Process -Id $notepad.Id -ErrorAction SilentlyContinue
+
       - name: Heap memory in the window
         shell: pwsh
         run: |

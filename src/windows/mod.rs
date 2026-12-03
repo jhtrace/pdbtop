@@ -158,3 +158,33 @@ impl System for WindowsSystem {
         Some(self.waits.as_ref()?.take_tick())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The window starts heap recording after CPU sampling is running,
+    /// unlike `--heap`, which starts both at once. Needs an elevated
+    /// prompt and BUSY_EXE pointing at tests/busy/busy.exe, so CI runs
+    /// it with --ignored.
+    #[test]
+    #[ignore]
+    fn heap_recording_started_later_gets_events() {
+        let busy = std::env::var("BUSY_EXE").expect("BUSY_EXE");
+        let mut child = std::process::Command::new(busy)
+            .args(["20", "memory"])
+            .spawn()
+            .unwrap();
+        let mut system = WindowsSystem::start(&[], &Filter::default(), false).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        system.take_tick();
+        system.start_heap(&[child.id()]).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        let events = system.heap_snapshot().unwrap().events;
+        let _ = child.kill();
+        assert!(
+            events > 0,
+            "no heap events after starting heap recording late"
+        );
+    }
+}
