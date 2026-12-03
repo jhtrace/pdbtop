@@ -9,6 +9,7 @@
 //! which costs a few percent of CPU on a busy machine. That is why this is
 //! only on while the Waits view records a process.
 
+use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use windows_sys::Win32::System::Diagnostics::Etw::{
@@ -18,6 +19,7 @@ use windows_sys::Win32::System::Diagnostics::Etw::{
 use windows_sys::Win32::System::Performance::QueryPerformanceFrequency;
 use windows_sys::core::GUID;
 
+use super::process::process_name;
 use super::session::{
     STACK_WALK_GUID, STACK_WALK_OPCODE, Session, SessionProperties, raw_event, same_guid,
 };
@@ -43,6 +45,12 @@ static TRACKER: LazyLock<Mutex<Option<Tracker>>> = LazyLock::new(|| Mutex::new(N
 
 struct Tracker {
     waits: WaitTracker,
+    /// A program (like `app.exe`) whose processes are watched as soon as
+    /// their first thread shows up, so a program that is about to start
+    /// is recorded from its first wait.
+    program: Option<String>,
+    /// Processes already compared with `program`.
+    checked: HashSet<u32>,
     /// Ticks of the performance counter per second, for nanoseconds.
     frequency: u64,
 }
@@ -52,8 +60,10 @@ pub struct WaitSession {
 }
 
 impl WaitSession {
-    pub fn start(pids: &[u32]) -> Result<Self, String> {
-        if pids.is_empty() {
+    /// Records the waits of `pids`, and of every process of `program`
+    /// that shows up while recording.
+    pub fn start(pids: &[u32], program: Option<&str>) -> Result<Self, String> {
+        if pids.is_empty() && program.is_none() {
             return Err("No running process to record waits for.".to_string());
         }
         let mut frequency = 0i64;
@@ -61,6 +71,8 @@ impl WaitSession {
         unsafe { QueryPerformanceFrequency(&mut frequency) };
         *lock_tracker() = Some(Tracker {
             waits: WaitTracker::new(pids),
+            program: program.map(str::to_string),
+            checked: HashSet::new(),
             frequency: frequency.max(1) as u64,
         });
 
@@ -137,6 +149,15 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
         && event.opcode == STACK_WALK_OPCODE
         && let Some(stack) = parse_stack_walk(event.data, event.pointer_size)
     {
+        if let Some(program) = &tracker.program
+            && tracker.checked.insert(stack.process_id)
+            && process_name(stack.process_id).eq_ignore_ascii_case(program)
+        {
+            tracker.waits.watch(stack.process_id);
+        }
+        if tracker.checked.len() > 100_000 {
+            tracker.checked.clear();
+        }
         tracker.waits.stack(
             nanoseconds(stack.timestamp),
             stack.process_id,

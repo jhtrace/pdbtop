@@ -332,8 +332,11 @@ fn record_next_start(
     let program = profile::program_file_name(args.name.as_deref().unwrap_or_default());
     let mut system = windows::WindowsSystem::start(symbol_folders, &Filter::default(), false)?;
     let running = windows::find_pids(&program);
+    // Everything is turned on before the program starts, so nothing from
+    // its first moments is missed.
     system.trace_heap_from_start(&program)?;
     system.start_heap(&[])?;
+    system.start_waits_for(&program)?;
     eprintln!("Waiting for {program} to start...");
     let pid = loop {
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -343,9 +346,10 @@ fn record_next_start(
         if let Some(pid) = started {
             break pid;
         }
+        // CPU samples from before the start are not part of the report.
+        system.take_tick();
     };
     eprintln!("{program} started ({pid}).");
-    system.start_waits(&[pid])?;
     let options = Options {
         filter: Filter {
             pid: Some(pid),
