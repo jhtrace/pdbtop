@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/banner.png" alt="pdbtop: which of your functions use the CPU right now, and on which line?" width="100%">
+  <img src="docs/notepad-map.gif" alt="The threads of Notepad as a turning 3D map: a ball per thread, and the threads of other processes that wake them" width="100%">
 </p>
 
 <p align="center">
@@ -16,9 +16,10 @@ CPU, which hold memory and where your threads wait, with the source file
 and line from your PDBs. No trace files, nothing to install: one exe that
 you double-click.
 
-<p align="center">
-  <img src="docs/window.png" alt="CPU view: the hottest functions, the call stacks that led there and the hot line" width="100%">
-</p>
+<sub>Above: the threads of Notepad while someone types into it, recorded
+with pdbtop. Blue balls are Notepad's threads, pink ones are threads of
+other programs that woke them, and the dots run from the thread that woke
+to the one it woke.</sub>
 
 ## Key capabilities
 
@@ -51,9 +52,54 @@ page and run `pdbtop` from a terminal (see [Linux](#linux) and
 [macOS](#macos)). There it shows the CPU view.
 
 To try it first without admin rights, run `pdbtop --demo`.
-<sub>All screenshots on this page use `--demo`, which shows made-up data.</sub>
+
+## Try it on Notepad
+
+Every Windows machine has a program to try pdbtop on. Open Notepad, start
+pdbtop, pick `notepad.exe` on the left and type something. Below is what
+pdbtop showed for 40 seconds of typing and pasting, recorded on Windows
+Server 2022. Microsoft does not ship Notepad's PDB, so Notepad's own
+functions show as `notepad.exe+offset`; Windows DLLs show their exported
+names. With your own program and its PDBs, every row also gets its source
+file and line.
+
+**Where the CPU goes.** Typing a line is mostly drawing it: `BitBlt` and
+`ExtTextOutWImpl` paint the text, `CCSetScrollInfo` moves the scroll bar,
+and `malloc` alone takes 12% of Notepad's time. The call stacks start with
+`in NtGdiBitBlt (win32u.dll)`, the system call the time was spent in.
+
+![CPU view of Notepad: drawing and scrolling functions at the top](docs/notepad-cpu.png)
+
+**Which code holds memory.** Turn on heap recording on the Heap memory
+tab and every allocation is counted by call stack. Notepad keeps very
+little: 56 KB after 40 seconds, most of it in a common controls dialog
+buffer and the text shaping cache. `tsfGetKeyState` allocated 35,198
+times and holds 432 bytes, which is what a busy but tidy code path looks
+like.
+
+![Heap memory view of Notepad: 56 KB held, by call stack](docs/notepad-heap.png)
+
+**Where the threads wait, and who wakes them.** Notepad's main thread
+spends almost all its time waiting for the next message. The Waits tab
+shows who ends those waits: the kernel (timers), `csrss.exe` (the
+keyboard input) and `explorer.exe`.
+
+![Waits view of Notepad: the message loop, woken by csrss.exe and explorer.exe](docs/notepad-waits.png)
+
+**How the threads fit together.** The map at the top of this page is the
+Threads tab for the same recording: Notepad's main thread in the middle,
+its few helper threads around it, and the threads of other programs that
+woke it in pink. Point at a pink ball to see which program it belongs to.
+Threads that exited wait in the corner.
 
 ## A closer look
+
+The screenshots in this section use `pdbtop --demo`, which shows made-up
+data for a program with PDBs and sources, so source lines appear.
+
+### Your functions, with the line that is hot
+
+![CPU view: the hottest functions, the call stacks that led there and the hot line](docs/window.png)
 
 ### Which code holds memory
 
@@ -78,8 +124,6 @@ The Threads tab draws the process as a small 3D map: a ball per thread,
 bigger for more CPU. While waits are recorded, each ball is coloured by
 what the thread does, and dots run from the thread that woke to the one
 it woke.
-
-![Thread map turning](docs/threads-map.gif)
 
 Click a ball to see what that thread is running or waiting on, who wakes
 it, and the source line.
@@ -200,7 +244,8 @@ HELD        BLOCKS    ALLOCS    FUNCTION          SOURCE            PROCESS
  2.1 MB     1100      9310      Parser::Parse     parser.cpp:148    myapp.exe (4242)
 ```
 
-- `HELD` bytes allocated by this function and not freed yet.
+- `HELD` bytes allocated by this function and not freed yet, in KB or
+  bytes when it is under a megabyte.
 - `BLOCKS` how many allocations that is.
 - `ALLOCS` every allocation from this function since pdbtop started.
 
@@ -258,7 +303,10 @@ for more CPU, with dots running from the thread that woke to the one it
 woke. It covers the time picked above the table (everything, the last
 minute, or a stretch dragged on the chart), and it is only drawn while it
 is open, so it costs nothing during a measurement. Drag to turn it and
-click a ball to see that thread's details.
+click a ball to see that thread's details. Point at a pink ball, a thread
+of another process, to see which program it belongs to. Threads that have
+exited leave the picture and gather in the bottom right corner. Picking
+another process starts the recording over for that process.
 What the threads pass to each other is not visible to a profiler; the map
 shows who hands work to whom.
 
