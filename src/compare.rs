@@ -68,13 +68,25 @@ pub fn summarize(replay: &mut Replay, filter: &Filter) -> Result<Summary, String
         let rows = heap_rows_with_freed(&snapshot, &filter, replay);
         let held: u64 = rows.iter().map(|row| row.live_bytes).sum();
         peak_held = Some(peak_held.unwrap_or(0).max(held));
+        // A function can have several rows (heap and VirtualAlloc), so
+        // add them up for this second before keeping the highest.
+        let mut now: HashMap<String, Place<u64>> = HashMap::new();
         for row in rows {
-            let place = memory.entry(row.function).or_insert(Place {
+            now.entry(row.function)
+                .or_insert(Place {
+                    value: 0,
+                    file: row.file,
+                    line: row.line,
+                })
+                .value += row.live_bytes;
+        }
+        for (function, held) in now {
+            let place = memory.entry(function).or_insert(Place {
                 value: 0,
-                file: row.file,
-                line: row.line,
+                file: held.file,
+                line: held.line,
             });
-            place.value = place.value.max(row.live_bytes);
+            place.value = place.value.max(held.value);
         }
     }
 
