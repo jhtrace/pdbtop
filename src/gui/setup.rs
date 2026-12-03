@@ -10,8 +10,6 @@ use super::worker::{Command, Model};
 use super::{App, paint_folder_icon, section_title};
 use crate::folders;
 
-const GOOD: egui::Color32 = egui::Color32::from_rgb(0x89, 0xd1, 0x85);
-
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     Symbols,
