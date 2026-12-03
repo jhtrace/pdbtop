@@ -8,6 +8,8 @@ use crate::ui::{Memory, System, ThreadInfo};
 use crate::waits::{ThreadStats, WaitKey, WaitStats, WaitTick};
 
 const DEMO_PID: u32 = 4242;
+/// A Windows process whose thread wakes the demo's main thread.
+const CSRSS_PID: u32 = 588;
 const SAMPLES_PER_SECOND: u64 = 8 * 1000;
 
 /// (address, function, file, line). Addresses are made up.
@@ -65,6 +67,13 @@ pub struct DemoSystem {
 }
 
 impl DemoSystem {
+    /// The short-lived helper thread alive this second, if any: a new
+    /// one every seven seconds, so exited threads pile up like in a real
+    /// program.
+    fn helper(&self) -> Option<u32> {
+        (self.second % 7 < 3).then(|| 4307 + (self.second / 7) as u32)
+    }
+
     pub fn new(heap: bool) -> Self {
         DemoSystem {
             second: 0,
@@ -175,6 +184,8 @@ impl Resolver for DemoSystem {
     fn process_name(&mut self, pid: u32) -> String {
         if pid == DEMO_PID {
             "demo.exe"
+        } else if pid == CSRSS_PID {
+            "csrss.exe"
         } else {
             "other.exe"
         }
@@ -268,8 +279,8 @@ impl System for DemoSystem {
         let mut threads = vec![thread(4301, "", 0x5000), thread(4306, "logger", 0xF000)];
         threads.extend((4302..4306).map(|tid| thread(tid, "worker", 0xD000)));
         // A short-lived helper comes and goes, so the count moves.
-        if self.second % 7 < 3 {
-            threads.push(thread(4307, "", 0x4000));
+        if let Some(tid) = self.helper() {
+            threads.push(thread(tid, "", 0x4000));
         }
         threads
     }
@@ -334,6 +345,18 @@ impl System for DemoSystem {
             );
         }
         tick.threads.insert(4306, thread(20, 980, 40));
+        if let Some(tid) = self.helper() {
+            tick.threads.insert(tid, thread(300, 700, 30));
+        }
+        // Window messages come from another process.
+        tick.wakes.insert(
+            (CSRSS_PID, 720, 4301),
+            WaitStats {
+                count: 12,
+                total: ms(40),
+                longest: ms(5),
+            },
+        );
         // Workers wait for work, one is stuck behind the cache lock, and
         // the logger waits for the disk.
         let queue = vec![KERNEL, 0xB004, 0xD002, 0x5000];

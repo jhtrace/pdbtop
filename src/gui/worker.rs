@@ -131,10 +131,11 @@ impl ThreadRow {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct WakeLink {
-    /// The process of the waking thread.
-    pub from_pid: u32,
+    /// The process of the waking thread, as "csrss.exe (612)", so a
+    /// thread of another process says whose it is.
+    pub from_process: String,
     pub from: u32,
     pub to: u32,
     pub stats: WaitStats,
@@ -511,6 +512,11 @@ impl Worker {
         if new_process {
             system.watch(self.state.selected);
             self.alive.clear();
+            // Recording running and waiting moves to the new process and
+            // starts over, so the map holds only that process.
+            if self.state.wait_pid.is_some() && self.state.opened.is_none() {
+                self.apply_to_state(Command::TrackWaits(self.state.selected.is_some()), system);
+            }
             if let Some(pid) = self.state.selected {
                 self.update_threads(pid, system);
             }
@@ -925,7 +931,7 @@ impl Worker {
             .wakes(&stats)
             .into_iter()
             .map(|((from_pid, from, to), stats)| WakeLink {
-                from_pid,
+                from_process: format!("{} ({from_pid})", system.process_name(from_pid)),
                 from,
                 to,
                 stats,

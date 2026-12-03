@@ -773,9 +773,16 @@ impl App {
                     .color(THREAD)
                     .strong(),
             );
+            let shown = match model.period {
+                Period::All => String::new(),
+                Period::Last(seconds) => format!("  ·  map shows the last {seconds} s"),
+                Period::Range(..) => "  ·  map shows the picked stretch".to_string(),
+            };
             ui.label(
-                RichText::new(format!("now, at most {} so far", model.thread_peak)).color(TEXT_DIM),
-            );
+                RichText::new(format!("now, at most {} so far{shown}", model.thread_peak))
+                    .color(TEXT_DIM),
+            )
+            .on_hover_text("Drag across the threads chart to look at only that stretch");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if recording {
                     if model.opened.is_none() && ui.button("Stop recording").clicked() {
