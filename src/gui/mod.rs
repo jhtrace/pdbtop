@@ -59,6 +59,9 @@ struct App {
     symbol_input: String,
     source_input: String,
     folder_error: Option<String>,
+    /// A folder list changed on the folders page, shown until the worker
+    /// has taken it over.
+    pending_folders: std::collections::HashMap<setup::Kind, Vec<std::path::PathBuf>>,
     /// The source position last scrolled to, so the view jumps only when
     /// a different line is picked.
     scrolled_to: Option<(String, u32)>,
@@ -86,6 +89,7 @@ impl App {
             symbol_input: String::new(),
             source_input: String::new(),
             folder_error: None,
+            pending_folders: Default::default(),
             scrolled_to: None,
             show_frame: false,
             drag_from: None,

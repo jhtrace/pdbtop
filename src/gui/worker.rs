@@ -5,7 +5,7 @@
 //! second, and after every command, this thread publishes a fresh `Model`.
 //! DbgHelp is not thread safe, so it is only ever used from here.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -242,8 +242,9 @@ pub struct Model {
 
     pub symbol_folders: Vec<PathBuf>,
     pub source_folders: Vec<PathBuf>,
-    /// Matching files in each folder above; None when it is not a folder.
-    /// Two maps, since one folder can be in both lists.
+    /// Matching files in each folder above; None when it is not a folder,
+    /// missing while it is still being looked through. Two maps, since
+    /// one folder can be in both lists.
     pub symbol_files: HashMap<PathBuf, Option<usize>>,
     pub source_files: HashMap<PathBuf, Option<usize>>,
     pub symbol_status: SymbolStatus,
@@ -279,11 +280,13 @@ pub fn spawn(
             frame_for: None,
             heap_started: Instant::now(),
             heap_protected: false,
+            folder_files: Arc::default(),
             names: HashMap::new(),
             thread_names: HashMap::new(),
             alive: Default::default(),
         };
         worker.count_folder_files();
+        worker.publish();
         worker.run(start, commands);
     })
 }
@@ -410,7 +413,27 @@ struct Worker {
     frame_for: Option<(RowKey, u64)>,
     heap_started: Instant,
     heap_protected: bool,
+    /// Files counted in each folder, filled in by a thread of its own so
+    /// that a big folder does not hold up the window.
+    folder_files: Arc<Mutex<FolderFiles>>,
     settings: Settings,
+}
+
+#[derive(Default)]
+struct FolderFiles {
+    symbols: HashMap<PathBuf, Option<usize>>,
+    sources: HashMap<PathBuf, Option<usize>>,
+    /// Folders being counted now, so a later change does not start a
+    /// second count of the same folder.
+    counting_symbols: HashSet<PathBuf>,
+    counting_sources: HashSet<PathBuf>,
+}
+
+impl FolderFiles {
+    fn copy_to(&self, model: &mut Model) {
+        model.symbol_files = self.symbols.clone();
+        model.source_files = self.sources.clone();
+    }
 }
 
 impl Worker {
@@ -546,19 +569,22 @@ impl Worker {
                 state.frame = None;
             }
             Command::SetSymbolFolders(folders) => {
+                // Shown first: loading the symbols can take a while.
+                state.symbol_folders = folders.clone();
+                self.count_folder_files();
+                self.publish();
                 system.set_symbol_folders(&pdb_folder_list(&folders));
-                state.symbol_folders = folders;
                 // New PDBs can add variables to the frame already shown.
                 self.frame_for = None;
-                self.count_folder_files();
                 self.save_folders();
             }
             Command::SetSourceFolders(folders) => {
-                self.source_map =
-                    SourceMap::new(&self.settings.source_maps, folders.clone()).unwrap_or_default();
-                state.source_folders = folders;
-                self.found_sources.clear();
+                state.source_folders = folders.clone();
                 self.count_folder_files();
+                self.publish();
+                self.source_map =
+                    SourceMap::new(&self.settings.source_maps, folders).unwrap_or_default();
+                self.found_sources.clear();
                 self.save_folders();
             }
             Command::TrackHeap(on) => {
@@ -987,9 +1013,14 @@ impl Worker {
     }
 
     fn publish(&self) {
+        // The same lock order as the folder counting thread: files, then
+        // the model.
+        let files = self.folder_files.lock().unwrap_or_else(|p| p.into_inner());
         let mut model = self.model.lock().unwrap_or_else(|p| p.into_inner());
         *model = self.state.clone();
+        files.copy_to(&mut model);
         drop(model);
+        drop(files);
         self.ctx.request_repaint();
     }
 }
@@ -1046,15 +1077,62 @@ fn process_rows(window: &Window, system: &mut dyn System) -> Vec<ProcessRow> {
 }
 
 impl Worker {
+    /// Counts the files in folders not counted yet, on a thread of its
+    /// own. The page says "looking inside" until the count arrives.
     fn count_folder_files(&mut self) {
-        let state = &mut self.state;
-        let count = |list: &[PathBuf], wanted| {
-            list.iter()
-                .map(|folder| (folder.clone(), folders::count_files(folder, wanted)))
-                .collect()
+        let symbols = &self.state.symbol_folders;
+        let sources = &self.state.source_folders;
+        let (new_symbols, new_sources) = {
+            let mut files = self.folder_files.lock().unwrap_or_else(|p| p.into_inner());
+            // A removed folder is counted again if it comes back.
+            files.symbols.retain(|folder, _| symbols.contains(folder));
+            files.sources.retain(|folder, _| sources.contains(folder));
+            let new = |list: &[PathBuf],
+                       known: &HashMap<PathBuf, Option<usize>>,
+                       counting: &mut HashSet<PathBuf>| {
+                let new = list
+                    .iter()
+                    .filter(|folder| !known.contains_key(*folder) && !counting.contains(*folder))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                counting.extend(new.iter().cloned());
+                new
+            };
+            let files = &mut *files;
+            (
+                new(symbols, &files.symbols, &mut files.counting_symbols),
+                new(sources, &files.sources, &mut files.counting_sources),
+            )
         };
-        state.symbol_files = count(&state.symbol_folders, folders::is_symbol_file);
-        state.source_files = count(&state.source_folders, folders::is_source_file);
+        if new_symbols.is_empty() && new_sources.is_empty() {
+            return;
+        }
+        let files = self.folder_files.clone();
+        let model = self.model.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let lock = || files.lock().unwrap_or_else(|p| p.into_inner());
+            let show = || {
+                lock().copy_to(&mut model.lock().unwrap_or_else(|p| p.into_inner()));
+                ctx.request_repaint();
+            };
+            for folder in new_symbols {
+                let n = folders::count_files(&folder, folders::is_symbol_file);
+                let mut files = lock();
+                files.counting_symbols.remove(&folder);
+                files.symbols.insert(folder, n);
+                drop(files);
+                show();
+            }
+            for folder in new_sources {
+                let n = folders::count_files(&folder, folders::is_source_file);
+                let mut files = lock();
+                files.counting_sources.remove(&folder);
+                files.sources.insert(folder, n);
+                drop(files);
+                show();
+            }
+        });
     }
 
     /// Remembers the folder lists for the next start.
