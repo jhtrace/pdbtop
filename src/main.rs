@@ -36,8 +36,9 @@ use profile::{Filter, HISTORY_SECONDS, Period};
 use source::SourceMap;
 use ui::{Options, System};
 
-/// Live view of the functions using the most CPU on this machine, with
-/// source lines from your PDBs. Run it from an administrator terminal.
+/// Shows the functions that use the CPU, hold memory that keeps growing
+/// and wait, with source lines from your PDBs. Run it from an
+/// administrator terminal.
 #[derive(Parser)]
 #[command(version)]
 struct Args {

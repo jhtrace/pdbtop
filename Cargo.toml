@@ -2,7 +2,7 @@
 name = "pdbtop"
 version = "0.6.0"
 edition = "2024"
-description = "Live view of the hottest functions on Windows, with source lines from your PDBs"
+description = "Find the functions that use CPU, leak memory and wait on Windows, with source lines from your PDBs"
 license = "MIT"
 repository = "https://github.com/jhtrace/pdbtop"
 readme = "README.md"

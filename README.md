@@ -10,11 +10,12 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
 </p>
 
-pdbtop is `top` for the functions in your programs. It samples every CPU
-about 1000 times a second and shows, live, which of your functions use the
-CPU, which hold memory and where your threads wait, with the source file
-and line from your PDBs. No trace files, nothing to install: one exe that
-you double-click.
+pdbtop shows which of your functions use the CPU, which keep memory that
+keeps growing, and where your threads wait, each with the source file and
+line from your PDBs. It works live on a running program, can wait for a
+program to start and record it from its first moment, and lets Claude Code
+do the same and fix what it finds. No trace files, nothing to install: one
+exe that you double-click.
 
 <sub>Above: the threads of Notepad while someone types into it, recorded
 with pdbtop. Blue balls are Notepad's threads, pink ones are threads of
@@ -28,8 +29,13 @@ to the one it woke.</sub>
 - **Your code, not Windows**: time spent in `ntdll.dll`, `KernelBase.dll`
   or the C runtime is counted under the function of yours that called it,
   with the source line of that call.
-- **Who holds memory**: every heap allocation with its call stack, and a
-  running total of what each one still holds.
+- **Memory that keeps growing**: every heap and `VirtualAlloc`
+  allocation with its call stack, what each stack still holds, and how
+  much it grew in the last minute. Sort by `Growing` and leaks come first.
+- **From the program's first moment**: type a program's name and pdbtop
+  waits for it to start, then records its CPU, memory and waits from
+  there. This also works on Windows 10 versions that cannot add heap
+  recording to a program already running.
 - **Where threads wait**: locks, condition variables, sleeps and file I/O,
   and for each wait the code that woke the thread.
 - **A map of your threads**: a turning 3D picture of which thread runs,
@@ -95,7 +101,7 @@ and `malloc` alone takes 12% of Notepad's time. The call stacks start with
 
 ![CPU view of Notepad: drawing and scrolling functions at the top](docs/notepad-cpu.png)
 
-**Which code holds memory.** Turn on heap recording on the Heap memory
+**Which code holds memory.** Start recording on the Heap memory
 tab and every allocation is counted by call stack. Notepad keeps very
 little: 56 KB after 40 seconds, most of it in a common controls dialog
 buffer and the text shaping cache. `tsfGetKeyState` allocated 35,198
@@ -129,9 +135,10 @@ data for a program with PDBs and sources, so source lines appear.
 ### Which code holds memory
 
 The Heap memory tab records every allocation with its call stack and
-keeps a running total of what each stack still holds. `std::vector` and
+keeps a running total of what each stack still holds, how much it grew in
+the last minute, and a line of the last 10 minutes. `std::vector` and
 `operator new` are stepped over, so the bytes are charged to your
-function.
+function. Sort by `Growing` to put the memory that keeps climbing first.
 
 ![Heap memory view](docs/heap.png)
 
@@ -181,6 +188,7 @@ it with "Run as administrator", then:
 ```
 pdbtop                      open the window
 pdbtop --name myapp         open the window with myapp.exe picked
+pdbtop --name myapp --next-start    wait for myapp.exe to start, record everything
 pdbtop --demo               made-up data, to try it without admin rights
 pdbtop --tui --name myapp   the live view in the terminal instead
 pdbtop --tui --name myapp --heap    also show which call stacks hold heap memory
@@ -190,15 +198,17 @@ pdbtop --open run.pdbtop    open a saved recording
 pdbtop --open run.pdbtop --report    print a saved recording as a text report
 pdbtop --list               list the running processes
 pdbtop mcp                  serve Claude Code and other MCP clients (see below)
-pdbtop --name myapp --next-start    wait for myapp.exe to start, record everything
 ```
 
 To record a program from its very first moment, start pdbtop before it.
 In the window, type the program's name in the process filter and click
 "Wait for myapp.exe to start"; from the command line, add `--next-start`.
-When the program starts, pdbtop picks it and records its CPU, heap memory
-and waits from then on. This also records the heap on Windows 10 versions
-that do not pass heap recording on to a program that is already running.
+While it waits, the window shows a spinner and Cancel and nothing else.
+When the program starts, pdbtop picks it, says so, and records its CPU,
+heap memory and waits from then on. If that first process exits and the
+program goes on in a new one (a launcher, a restart), pdbtop moves to the
+new one. This also records the heap on Windows 10 versions that do not
+pass heap recording on to a program that is already running.
 
 Started from a terminal, pdbtop runs in that terminal, which waits for it
 and shows its report or error. Started with a double click, it opens only
@@ -299,8 +309,12 @@ to `Cache::Insert`. Enter shows the full call stacks.
 
 What to keep in mind:
 
-- Only allocations made after pdbtop started are counted. Memory the
-  program allocated earlier is not in the table.
+- Only allocations made after recording started are counted. Memory the
+  program allocated earlier is not in the table; to see everything, record
+  it from its start (`--next-start`, or "Wait for" in the window).
+- Some Windows 10 versions send no heap events for a program that is
+  already running. The table then stays empty and pdbtop offers to record
+  the program from its next start instead.
 - Every allocation now writes an event and walks the stack, so the
   program runs slower while `--heap` is on, noticeably so if it allocates
   a lot. The CPU view stays as light as before.
@@ -455,14 +469,24 @@ pdbtop --name myapp --source-map E:\agent\_work\7\s=C:\src\myapp
 ## How it works
 
 pdbtop starts its own kernel ETW session with the `PROFILE` flag and call
-stacks turned on for `SampledProfile` events. Events are read in real time
-and counted in memory; nothing is written to disk. Addresses are turned
-into names and lines with DbgHelp, and only for the addresses that actually
-show up, so a large PDB costs nothing until one of its functions gets hot.
+stacks turned on for `SampledProfile` events, about 1000 samples a second
+per CPU. Heap memory comes from the `Microsoft-Windows-Heap` provider,
+`VirtualAlloc` and waits from kernel events, all with call stacks. Events
+are read in real time and counted in memory; nothing is written to disk.
+Addresses are turned into names and lines with DbgHelp, and only for the
+addresses that actually show up, so a large PDB costs nothing until one of
+its functions gets hot.
 
-It uses a private "system logger" session, so it does not take the shared
-"NT Kernel Logger" away from other tools. The session is stopped on exit,
-on Ctrl+C and when the console window is closed.
+It uses private "system logger" sessions, so it does not take the shared
+"NT Kernel Logger" away from other tools. The sessions are stopped on
+exit, on Ctrl+C and when the console window is closed. Recording a program
+from its start sets the program's heap tracing flag in the registry
+(Image File Execution Options), and pdbtop takes it off again when it
+closes.
+
+The window draws at most 30 frames a second, and 15 when Windows draws it
+in software, as in a VM without a graphics card, so moving the mouse over
+it does not take a slow machine's CPU.
 
 ## Limits
 
