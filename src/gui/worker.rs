@@ -225,6 +225,8 @@ pub struct Model {
     pub heap_rows: Vec<HeapRow>,
     /// The process whose heap is being recorded.
     pub heap_pid: Option<u32>,
+    /// What the heap header names: the process, or the program followed.
+    pub heap_name: String,
     pub heap_held: u64,
     /// How much the recorded process holds more than a minute ago.
     pub heap_growth: i64,
@@ -308,6 +310,8 @@ pub fn spawn(
             heap_started: Instant::now(),
             heap_protected: false,
             waiting: None,
+            following: None,
+            alive_pids: HashSet::new(),
             heap_trend: HeapTrend::default(),
             folder_files: Arc::default(),
             names: HashMap::new(),
@@ -445,6 +449,13 @@ struct Worker {
     /// After WaitForStart: the program, and its processes running then.
     /// A new process of it gets picked and recorded.
     waiting: Option<(String, Vec<u32>)>,
+    /// The same, once the program has started: the heap recording keeps
+    /// every new process of it, so the table shows all of them, and when
+    /// the process picked exits (a launcher that starts the program
+    /// again, say), the next one is picked.
+    following: Option<(String, Vec<u32>)>,
+    /// The processes running at the last update.
+    alive_pids: HashSet<u32>,
     /// What each heap row held over time, to see which keep growing.
     heap_trend: HeapTrend,
     /// Files counted in each folder, filled in by a thread of its own so
@@ -625,6 +636,7 @@ impl Worker {
                 self.save_folders();
             }
             Command::TrackHeap(on) => {
+                self.following = None;
                 self.heap_trend = HeapTrend::default();
                 state.heap_error = None;
                 state.heap_pid = None;
@@ -649,6 +661,7 @@ impl Worker {
             Command::WaitForStart(None) => {
                 state.waiting_for = None;
                 self.waiting = None;
+                self.following = None;
                 // The recordings for the program, not for one process.
                 if state.heap_pid.is_none() {
                     system.stop_heap();
@@ -665,6 +678,7 @@ impl Worker {
                     .filter(|(_, name)| name.eq_ignore_ascii_case(&program))
                     .map(|(pid, _)| pid)
                     .collect();
+                self.following = None;
                 self.heap_trend = HeapTrend::default();
                 state.heap_error = None;
                 state.heap_pid = None;
@@ -688,6 +702,12 @@ impl Worker {
                 if let Err(error) = system.start_waits_for(&program) {
                     state.wait_error = Some(error);
                 }
+                // The program is only noticed while sampling runs.
+                if state.paused {
+                    self.stale_waits = WAITS_DELAY + 1;
+                }
+                state.paused = false;
+                state.recorded = false;
                 state.waiting_for = Some(program.clone());
                 self.waiting = Some((program, running));
             }
@@ -825,9 +845,20 @@ impl Worker {
         let snapshot = system.heap_snapshot();
         match &snapshot {
             Some(snapshot) => {
-                let recorded = Filter {
-                    pid: self.state.heap_pid,
-                    name: None,
+                let recorded = match &self.following {
+                    Some((program, _)) => Filter {
+                        pid: None,
+                        name: Some(program.clone()),
+                    },
+                    None => Filter {
+                        pid: self.state.heap_pid,
+                        name: None,
+                    },
+                };
+                self.state.heap_name = match (&self.following, self.state.heap_pid) {
+                    (Some((program, _)), _) => program.clone(),
+                    (None, Some(pid)) => system.process_name(pid),
+                    (None, None) => String::new(),
                 };
                 let mut rows = build_heap_report(snapshot, &recorded, system);
                 self.heap_trend.record(self.window.next_second(), &rows);
@@ -1080,21 +1111,34 @@ impl Worker {
 
     /// After WaitForStart, picks the first new process of that program and
     /// records everything for it. The heap recording already holds its
-    /// allocations from its start, so it keeps running.
+    /// allocations from its start, so it keeps running. When that process
+    /// exits and another new one of the program runs, picks that one.
     fn pick_started_program(&mut self, system: &mut dyn System) {
+        if self.waiting.is_none()
+            && let Some(selected) = self.state.selected
+            && self.following.is_some()
+            && !self.alive_pids.contains(&selected)
+        {
+            self.waiting = self.following.take();
+        }
         let Some((program, running)) = &self.waiting else {
             return;
         };
         let started = self
-            .names
+            .alive_pids
             .iter()
-            .find(|(pid, name)| name.eq_ignore_ascii_case(program) && !running.contains(pid))
-            .map(|(pid, _)| *pid);
+            .copied()
+            .filter(|pid| !running.contains(pid))
+            .find(|pid| {
+                self.names
+                    .get(pid)
+                    .is_some_and(|name| name.eq_ignore_ascii_case(program))
+            });
         let Some(pid) = started else {
             return;
         };
         self.state.caught = Some((program.clone(), pid));
-        self.waiting = None;
+        self.following = self.waiting.take();
         self.state.waiting_for = None;
         self.apply(Command::SelectProcess(Some(pid)), system);
         if system.heap_snapshot().is_some() {
@@ -1111,7 +1155,9 @@ impl Worker {
     /// reused; the old program's samples must not count for the new one.
     /// Samples of programs that simply exited are kept, to look at later.
     fn forget_reused_pids(&mut self, system: &mut dyn System) {
+        self.alive_pids.clear();
         for (pid, name) in system.processes() {
+            self.alive_pids.insert(pid);
             match self.names.insert(pid, name.clone()) {
                 Some(old) if old != name => self.window.forget(pid),
                 _ => {}
