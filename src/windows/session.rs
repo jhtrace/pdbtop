@@ -138,6 +138,7 @@ unsafe extern "system" fn on_console_close(_event: u32) -> i32 {
     for name in SESSION_NAMES {
         stop_session(name);
     }
+    super::heap_flags::undo_all();
     FALSE // let Windows continue with the default handling (exit)
 }
 

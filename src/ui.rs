@@ -90,10 +90,9 @@ pub trait System: Resolver {
     fn set_paused(&mut self, _paused: bool) {}
     /// After Reset, what is saved starts again from now.
     fn restart_tape(&mut self) {}
-    /// Asks Windows to trace the heap of every new start of this process's
-    /// program, for when heap events of a running process do not arrive.
-    /// Returns the program name. Undone when the system is dropped.
-    fn trace_heap_from_start(&mut self, _pid: u32) -> Result<String, String> {
+    /// Asks Windows to trace the heap of every new start of `program`
+    /// (like `app.exe`) from its first allocation. Undone when pdbtop closes.
+    fn trace_heap_from_start(&mut self, _program: &str) -> Result<(), String> {
         Err("Only on Windows.".to_string())
     }
 }

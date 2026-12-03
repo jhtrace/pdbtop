@@ -309,8 +309,8 @@ impl System for Taped {
     fn start_heap(&mut self, pids: &[u32]) -> Result<(), String> {
         self.inner.start_heap(pids)
     }
-    fn trace_heap_from_start(&mut self, pid: u32) -> Result<String, String> {
-        self.inner.trace_heap_from_start(pid)
+    fn trace_heap_from_start(&mut self, program: &str) -> Result<(), String> {
+        self.inner.trace_heap_from_start(program)
     }
     fn stop_heap(&mut self) {
         self.inner.stop_heap();

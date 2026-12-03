@@ -337,6 +337,21 @@ impl App {
                 if side_row(ui, model.selected.is_none(), "All processes", "", None).clicked() {
                     self.send(Command::SelectProcess(None));
                 }
+                // A program that is not running yet can be waited for.
+                let typed = self.process_filter.trim();
+                if !typed.is_empty() && model.opened.is_none() && model.waiting_for.is_none() {
+                    let program = crate::profile::program_file_name(typed);
+                    let label = format!("Wait for {program} to start  ");
+                    if side_row(ui, false, &label, "records everything", None)
+                        .on_hover_text(
+                            "Start the program after this. pdbtop picks it the moment it \
+                             starts and records its CPU, heap memory and waits from then.",
+                        )
+                        .clicked()
+                    {
+                        self.send(Command::WaitForStart(Some(program)));
+                    }
+                }
                 let filter = self.process_filter.to_lowercase();
                 for process in &model.processes {
                     if !filter.is_empty()
@@ -434,6 +449,7 @@ impl App {
                 bottom: 6,
             })
             .show(ui, |ui| {
+                self.waiting_banner(ui, model);
                 self.charts(ui, model);
                 ui.add_space(10.0);
                 match model.view {
@@ -748,39 +764,60 @@ impl App {
     /// When no heap event arrives at all, offers to record the program
     /// from its next start, which works on every Windows 10.
     fn heap_from_start(&mut self, ui: &mut Ui, model: &Model, name: &str) {
-        if model.opened.is_some() {
+        if model.opened.is_some() || model.waiting_for.is_some() || !model.heap_silent {
             return;
         }
         ui.add_space(10.0);
         indented(ui, |ui| {
-            if let Some(program) = &model.heap_waiting {
-                ui.label(
-                    RichText::new(format!(
-                        "Waiting for {program} to start again. Close it and open it; \
-                         pdbtop picks the new one and records its heap from the start."
-                    ))
-                    .color(HEAP),
-                );
-            } else if model.heap_silent {
-                ui.label(
-                    RichText::new(
-                        "Some Windows 10 versions do not pass heap recording on to a \
-                         program that is already running. Windows can trace the program \
-                         from its next start instead. pdbtop turns that on now and turns \
-                         it off when it closes.",
-                    )
-                    .color(TEXT_DIM),
-                );
-                ui.add_space(6.0);
-                let button = egui::Button::new(
-                    RichText::new(format!("Record {name} from its next start")).color(TEXT_BRIGHT),
+            ui.label(
+                RichText::new(
+                    "Some Windows 10 versions do not pass heap recording on to a \
+                     program that is already running. Windows can trace the program \
+                     from its next start instead. pdbtop turns that on now and turns \
+                     it off when it closes.",
                 )
-                .fill(ACCENT);
-                if ui.add(button).clicked() {
-                    self.send(Command::HeapFromStart);
-                }
+                .color(TEXT_DIM),
+            );
+            ui.add_space(6.0);
+            let button = egui::Button::new(
+                RichText::new(format!("Record {name} from its next start")).color(TEXT_BRIGHT),
+            )
+            .fill(ACCENT);
+            if ui.add(button).clicked() {
+                self.send(Command::WaitForStart(Some(name.to_string())));
             }
         });
+    }
+
+    /// While waiting for a program to start: what happens then, and a way
+    /// to stop waiting.
+    fn waiting_banner(&mut self, ui: &mut Ui, model: &Model) {
+        let Some(program) = &model.waiting_for else {
+            return;
+        };
+        egui::Frame::new()
+            .fill(SIDE)
+            .stroke(Stroke::new(1.0, ACCENT))
+            .corner_radius(4)
+            .inner_margin(10)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(format!(
+                            "Waiting for {program} to start. The moment it does, pdbtop \
+                             picks it and records its CPU, heap memory and waits from the start."
+                        ))
+                        .color(TEXT_BRIGHT),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Cancel").clicked() {
+                            self.send(Command::WaitForStart(None));
+                        }
+                    });
+                });
+            });
+        ui.add_space(10.0);
     }
 
     fn waits_area(&mut self, ui: &mut Ui, model: &Model) {

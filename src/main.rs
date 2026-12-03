@@ -86,6 +86,12 @@ struct Args {
     #[arg(long)]
     waits: bool,
 
+    /// Wait for the --name program to start, then record its CPU, heap and
+    /// waits from its first moment. Works also on Windows versions that do
+    /// not pass heap recording on to a program already running.
+    #[arg(long)]
+    next_start: bool,
+
     /// Use the terminal screen instead of the window.
     #[arg(long)]
     tui: bool,
@@ -136,6 +142,9 @@ fn run(args: Args) -> Result<(), String> {
             "--save keeps at most {HISTORY_SECONDS} seconds. Use --seconds {HISTORY_SECONDS} or less."
         ));
     }
+    if args.next_start && args.name.is_none() {
+        return Err("--next-start needs the program to wait for: --name app.exe".to_string());
+    }
     if args.seconds.is_none() && !args.tui {
         return run_window(&args);
     }
@@ -166,9 +175,11 @@ fn run(args: Args) -> Result<(), String> {
 fn run_window(args: &Args) -> Result<(), String> {
     // Folders added in the window on an earlier run.
     let saved = saved::load();
+    let wait_for = args.name.clone().filter(|_| args.next_start);
     let settings = gui::Settings {
         pid: args.pid,
-        name: args.name.clone(),
+        // A program waited for is picked when it starts, not before.
+        name: args.name.clone().filter(|_| !args.next_start),
         symbol_folders: saved::merge(
             folder_args("--symbols", &args.symbol_paths)?,
             &saved.symbols,
@@ -180,6 +191,7 @@ fn run_window(args: &Args) -> Result<(), String> {
         source_maps: args.source_map.clone(),
         period: period(args),
         heap: args.heap,
+        wait_for,
         opened: None,
     };
     // Checked here so a bad value is reported before the window opens.
@@ -190,6 +202,7 @@ fn run_window(args: &Args) -> Result<(), String> {
         let settings = gui::Settings {
             pid: replay.pid(),
             heap: replay.has_heap(),
+            wait_for: None,
             opened: path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned()),
@@ -299,6 +312,9 @@ fn run_on_this_machine(options: &Options, args: &Args) -> Result<(), String> {
         .flat_map(|folder| folders::pdb_folders(folder))
         .map(|folder| folder.display().to_string())
         .collect();
+    if args.next_start {
+        return record_next_start(&symbol_folders, options, args);
+    }
     let mut system = windows::WindowsSystem::start(&symbol_folders, &options.filter, args.heap)?;
     if args.waits {
         system.start_waits(&windows::find_filter_pids(&options.filter)?)?;
@@ -306,10 +322,45 @@ fn run_on_this_machine(options: &Options, args: &Args) -> Result<(), String> {
     show(Box::new(system), options, args)
 }
 
+/// `--next-start`: waits for the program to start, then records all of it.
+#[cfg(windows)]
+fn record_next_start(
+    symbol_folders: &[String],
+    options: &Options,
+    args: &Args,
+) -> Result<(), String> {
+    let program = profile::program_file_name(args.name.as_deref().unwrap_or_default());
+    let mut system = windows::WindowsSystem::start(symbol_folders, &Filter::default(), false)?;
+    let running = windows::find_pids(&program);
+    system.trace_heap_from_start(&program)?;
+    system.start_heap(&[])?;
+    eprintln!("Waiting for {program} to start...");
+    let pid = loop {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let started = windows::find_pids(&program)
+            .into_iter()
+            .find(|pid| !running.contains(pid));
+        if let Some(pid) = started {
+            break pid;
+        }
+    };
+    eprintln!("{program} started ({pid}).");
+    system.start_waits(&[pid])?;
+    let options = Options {
+        filter: Filter {
+            pid: Some(pid),
+            name: None,
+        },
+        period: options.period,
+        source_map: options.source_map.clone(),
+    };
+    show(Box::new(system), &options, args)
+}
+
 #[cfg(target_os = "linux")]
 fn run_on_this_machine(options: &Options, args: &Args) -> Result<(), String> {
-    if args.heap {
-        return Err("--heap is not available on Linux yet.".to_string());
+    if args.heap || args.next_start {
+        return Err("--heap and --next-start are not available on Linux yet.".to_string());
     }
     let symbol_folders: Vec<String> = folder_args("--symbols", &args.symbol_paths)?
         .iter()
@@ -321,8 +372,8 @@ fn run_on_this_machine(options: &Options, args: &Args) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn run_on_this_machine(options: &Options, args: &Args) -> Result<(), String> {
-    if args.heap {
-        return Err("--heap is not available on macOS yet.".to_string());
+    if args.heap || args.next_start {
+        return Err("--heap and --next-start are not available on macOS yet.".to_string());
     }
     if options.filter.pid.is_none() && options.filter.name.is_none() {
         return Err(

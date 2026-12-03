@@ -16,7 +16,7 @@ use crate::profile::{Filter, Location, Resolver, StackFrame, Tick};
 use crate::ui::{Memory, System, ThreadInfo};
 use crate::waits::WaitTick;
 
-pub use process::{hide_own_console, is_elevated, report_crashes, restart_elevated};
+pub use process::{find_pids, hide_own_console, is_elevated, report_crashes, restart_elevated};
 
 pub struct WindowsSystem {
     cpu: cpu::CpuSession,
@@ -25,15 +25,11 @@ pub struct WindowsSystem {
     symbols: symbols::Symbols,
     names: HashMap<u32, String>,
     bits_32: HashMap<u32, bool>,
-    /// Heap tracing turned on for programs, undone on drop.
-    heap_marked: Vec<heap_flags::Mark>,
 }
 
 impl Drop for WindowsSystem {
     fn drop(&mut self) {
-        for mark in &self.heap_marked {
-            mark.undo();
-        }
+        heap_flags::undo_all();
     }
 }
 
@@ -55,7 +51,6 @@ impl WindowsSystem {
             symbols: symbols::Symbols::new(symbol_paths),
             names: HashMap::new(),
             bits_32: HashMap::new(),
-            heap_marked: Vec::new(),
         })
     }
 }
@@ -131,12 +126,8 @@ impl System for WindowsSystem {
         Ok(())
     }
 
-    fn trace_heap_from_start(&mut self, pid: u32) -> Result<String, String> {
-        let program = self.process_name(pid);
-        if let Some(mark) = heap_flags::mark(&program)? {
-            self.heap_marked.push(mark);
-        }
-        Ok(program)
+    fn trace_heap_from_start(&mut self, program: &str) -> Result<(), String> {
+        heap_flags::trace_from_start(program)
     }
 
     fn is_32_bit(&mut self, pid: u32) -> bool {
@@ -219,15 +210,9 @@ mod tests {
     fn heap_recording_of_a_program_marked_before_it_starts_gets_events() {
         let busy = std::env::var("BUSY_EXE").expect("BUSY_EXE");
         let mut system = WindowsSystem::start(&[], &Filter::default(), false).unwrap();
-        let mut first = std::process::Command::new(&busy)
-            .args(["20"])
-            .spawn()
-            .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        let program = system.trace_heap_from_start(first.id()).unwrap();
-        let _ = first.kill();
-        let _ = first.wait();
-        // As the window does: record without a filter, then start it again.
+        // As the window does: mark the program, record without a filter,
+        // then start it.
+        system.trace_heap_from_start("busy.exe").unwrap();
         system.start_heap(&[]).unwrap();
         let mut child = std::process::Command::new(&busy)
             .args(["20", "memory"])
@@ -239,7 +224,6 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         drop(system);
-        assert_eq!(program, "busy.exe");
         assert!(
             snapshot.events > 0 && from_child,
             "no heap stacks from a program marked before it started"

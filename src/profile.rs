@@ -402,6 +402,17 @@ pub fn name_matches(name: &str, wanted: &str) -> bool {
     name.eq_ignore_ascii_case(wanted) || name.eq_ignore_ascii_case(&format!("{wanted}.exe"))
 }
 
+/// The file name of a program as the system lists it: on Windows `app`
+/// becomes `app.exe`.
+pub fn program_file_name(name: &str) -> String {
+    let name = name.trim();
+    if !cfg!(windows) || name.to_ascii_lowercase().ends_with(".exe") {
+        name.to_string()
+    } else {
+        format!("{name}.exe")
+    }
+}
+
 /// One line of the table: a function in a process.
 #[derive(Clone, Debug)]
 pub struct Row {
