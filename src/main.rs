@@ -350,10 +350,12 @@ fn record_next_start(
         system.take_tick();
     };
     eprintln!("{program} started ({pid}).");
+    // By name, not by this process id: a program that starts itself
+    // again (a launcher, a restart) goes on in a new process.
     let options = Options {
         filter: Filter {
-            pid: Some(pid),
-            name: None,
+            pid: None,
+            name: Some(program.clone()),
         },
         period: options.period,
         source_map: options.source_map.clone(),
