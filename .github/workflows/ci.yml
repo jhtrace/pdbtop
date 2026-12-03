@@ -85,6 +85,12 @@ jobs:
           $first = $lines[$start + 1]
           if ($first -notmatch "keep_buffers") { throw "expected keep_buffers in the 32-bit program, got: $first" }
 
+      - name: Heap recording started late, and from a program's next start
+        shell: pwsh
+        run: |
+          $env:BUSY_EXE = (Resolve-Path tests\busy\busy.exe).Path
+          cargo test --release -- --ignored --test-threads 1
+
       - name: Find the lock wait and the code holding the lock with pdbtop --waits
         shell: pwsh
         run: |

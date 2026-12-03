@@ -45,10 +45,9 @@ pub struct HeapSession {
 }
 
 impl HeapSession {
+    /// Records the heap of `pids`, or with none, of every process that has
+    /// heap tracing turned on for its program (see `heap_flags`).
     pub fn start(pids: &[u32]) -> Result<Self, String> {
-        if pids.is_empty() {
-            return Err("--heap needs a running process; none matched --pid or --name".to_string());
-        }
         let pids = &pids[..pids.len().min(MAX_PIDS)];
         *lock_recorder() = HeapRecorder::default();
 
@@ -80,8 +79,12 @@ impl HeapSession {
             EnableProperty: 0,
             ControlFlags: 0,
             SourceId: GUID::from_u128(0),
-            EnableFilterDesc: &mut filter,
-            FilterDescCount: 1,
+            EnableFilterDesc: if pids.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                &mut filter
+            },
+            FilterDescCount: u32::from(!pids.is_empty()),
         };
         // SAFETY: `filter` and `pids` outlive the call; the handle is ours.
         let status = unsafe {
