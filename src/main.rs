@@ -161,6 +161,9 @@ fn run(args: Args) -> Result<(), String> {
         && args.report
     {
         let mut replay = capture::Replay::open(path)?;
+        if replay.has_heap() {
+            replay.start_heap(&[])?;
+        }
         let options = Options {
             filter: Filter {
                 pid: args.pid.or(replay.pid()),
