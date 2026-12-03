@@ -128,7 +128,8 @@ and line from the program's PDB files. Start with list_processes, then record. T
 where memory jumps, record with heap on while the program does that work: the report shows \
 what is still held at the end by call stack, and the steepest rise during the recording with \
 the code that took the memory then, even if it was freed again. Save a recording of each \
-version to compare them. On Windows, recording needs pdbtop to run as administrator.";
+version doing the same work, then compare_recordings shows which functions take more memory or \
+CPU than before. On Windows, recording needs pdbtop to run as administrator.";
 
 fn tools() -> Value {
     let folders = json!({
@@ -189,6 +190,22 @@ fn tools() -> Value {
                 "required": ["path"],
             },
         },
+        {
+            "name": "compare_recordings",
+            "description": "Compares two saved .pdbtop recordings, for example of the version \
+    before a change and the one after: by function, the most memory held at one time and the \
+    share of CPU time, in both, the ones that grew the most first. Record both doing the same \
+    work, with heap on to compare memory.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "old": { "type": "string", "description": "The .pdbtop file of the earlier version." },
+                    "new": { "type": "string", "description": "The .pdbtop file of the later version." },
+                    "top": { "type": "integer", "minimum": 1, "maximum": MAX_TOP, "default": 20 },
+                },
+                "required": ["old", "new"],
+            },
+        },
     ])
 }
 
@@ -197,6 +214,7 @@ fn call(name: &str, arguments: &Value, config: &Config) -> Result<String, String
         "list_processes" => list_processes(arguments),
         "record" => record(arguments, config),
         "read_recording" => read_recording(arguments, config),
+        "compare_recordings" => compare_recordings(arguments),
         _ => Err(format!("unknown tool {name}")),
     }
 }
@@ -268,6 +286,28 @@ fn read_recording(arguments: &Value, config: &Config) -> Result<String, String> 
         format!("--top={top}"),
     ];
     folder_options(arguments, config, &mut options)?;
+    run_pdbtop(&options, Duration::from_secs(120))
+}
+
+fn compare_recordings(arguments: &Value) -> Result<String, String> {
+    let mut options = vec!["--compare".to_string()];
+    for key in ["old", "new"] {
+        let path = optional_text(arguments, key)?
+            .ok_or_else(|| format!("Give {key}, the path of a .pdbtop file."))?;
+        let path = recording_path(&path)?;
+        if !path.is_file() {
+            return Err(format!("{} is not a file.", path.display()));
+        }
+        // Never read as an option, whatever the file is called.
+        let path = if path.is_absolute() {
+            path
+        } else {
+            Path::new(".").join(path)
+        };
+        options.push(path.display().to_string());
+    }
+    let top = number(arguments, "top", 20, MAX_TOP)?;
+    options.push(format!("--top={top}"));
     run_pdbtop(&options, Duration::from_secs(120))
 }
 
@@ -490,7 +530,15 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["list_processes", "record", "read_recording"]);
+        assert_eq!(
+            names,
+            [
+                "list_processes",
+                "record",
+                "read_recording",
+                "compare_recordings"
+            ]
+        );
     }
 
     #[test]
@@ -524,6 +572,11 @@ mod tests {
         let config = Config::default();
         let error = read_recording(&json!({"path": "/etc/passwd"}), &config).unwrap_err();
         assert!(error.contains(".pdbtop"));
+        let error =
+            compare_recordings(&json!({"old": "a.pdbtop", "new": "/etc/passwd"})).unwrap_err();
+        assert!(error.contains("not a file") || error.contains(".pdbtop"));
+        let error = compare_recordings(&json!({"old": "a.pdbtop"})).unwrap_err();
+        assert!(error.contains("not a file") || error.contains("new"));
     }
 
     #[test]

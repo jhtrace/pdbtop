@@ -1,4 +1,5 @@
 mod capture;
+mod compare;
 mod demo;
 // The ETW decoders are Windows only; Linux shares the event types.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -121,6 +122,12 @@ struct Args {
     #[arg(long, requires = "open")]
     report: bool,
 
+    /// Compare two recordings, for example of the version before a change
+    /// and the one after: which functions hold more memory or use more
+    /// CPU than before. Prints a text report.
+    #[arg(long, num_args = 2, value_names = ["OLD", "NEW"])]
+    compare: Vec<std::path::PathBuf>,
+
     /// Print the running processes, id and name, and exit.
     #[arg(long)]
     list: bool,
@@ -157,6 +164,13 @@ fn run(args: Args) -> Result<(), String> {
             println!("{pid:>7}  {name}");
         }
         return Ok(());
+    }
+    if let [old, new] = args.compare.as_slice() {
+        let filter = Filter {
+            pid: args.pid,
+            name: args.name.clone(),
+        };
+        return compare::print_comparison(old, new, &filter, args.top);
     }
     if let Some(path) = &args.open
         && args.report
