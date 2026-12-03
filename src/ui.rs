@@ -11,7 +11,8 @@ use ratatui::widgets::{Block, Paragraph, Row as TableRow, Table, TableState};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::memory::{
-    HeapRow, HeapSnapshot, HeapTrend, build_heap_report, heap_call_paths, heap_rows_with_freed,
+    HeapRow, HeapSnapshot, HeapTrend, build_heap_report, heap_call_paths, heap_rise_paths,
+    heap_rows_with_freed,
 };
 use crate::own::inside_text;
 use crate::profile::{
@@ -165,7 +166,7 @@ fn record_heap(system: &mut dyn System, options: &Options, second: usize, heap: 
     }
     if let Some(snapshot) = system.heap_snapshot() {
         let rows = heap_rows_with_freed(&snapshot, &options.filter, system);
-        heap.record(second, &rows);
+        heap.record(second, &rows, &snapshot.stacks);
     }
 }
 
@@ -372,7 +373,12 @@ fn print_heap_report(
         );
     }
 
-    let Some(largest) = rows.first() else {
+    if let Some(largest) = rows.first() {
+        println!();
+        println!("Largest: {} in {}", largest.function, largest.process);
+        let paths = heap_call_paths(snapshot, largest, system, 3);
+        print_paths(&paths, |bytes| format!("{} held", byte_size(bytes)));
+    } else {
         println!(
             "No heap allocations held ({} heap events, {} with a call stack).",
             snapshot.events, snapshot.stacks_matched
@@ -385,12 +391,8 @@ fn print_heap_report(
                  instead: Heap memory tab, \"Record ... from its next start\"."
             );
         }
-        return;
-    };
-    println!();
-    println!("Largest: {} in {}", largest.function, largest.process);
-    let paths = heap_call_paths(snapshot, largest, system, 3);
-    print_paths(&paths, |bytes| format!("{} held", byte_size(bytes)));
+    }
+    // Also when everything was freed again by the end.
     let all = heap_rows_with_freed(snapshot, &options.filter, system);
     print_heap_spike(snapshot, trend, &all, system, top);
 }
@@ -436,8 +438,8 @@ fn print_heap_spike(
         );
     }
     if let Some(first) = rows.first() {
-        let paths = heap_call_paths(snapshot, first, system, 3);
-        print_paths(&paths, |bytes| format!("{} held now", byte_size(bytes)));
+        let paths = heap_rise_paths(snapshot, first, trend, span, system, 3);
+        print_paths(&paths, |bytes| format!("rose {}", byte_size(bytes)));
     }
 }
 

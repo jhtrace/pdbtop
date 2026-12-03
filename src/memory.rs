@@ -472,26 +472,58 @@ pub fn build_heap_report(
     rows
 }
 
-/// The call stacks behind one memory row, largest first. Frames start at
-/// the blamed function; allocator frames above it are left out.
+/// The call stacks behind one memory row, holding the most first. Frames
+/// start at the blamed function; allocator frames above it are left out.
 pub fn heap_call_paths(
     snapshot: &HeapSnapshot,
     row: &HeapRow,
     resolver: &mut dyn Resolver,
     limit: usize,
 ) -> Vec<CallPath> {
+    // For a function that freed everything again (a spike that went), its
+    // freed stacks are all there is to show.
+    let held = |stack: &StackTotals| {
+        (stack.live_blocks > 0 || row.live_blocks == 0).then_some(stack.live_bytes)
+    };
+    paths_by(snapshot, row, resolver, limit, held)
+}
+
+/// The call stacks behind one memory row that rose the most during
+/// `span`, freed again or not.
+pub fn heap_rise_paths(
+    snapshot: &HeapSnapshot,
+    row: &HeapRow,
+    trend: &HeapTrend,
+    span: (usize, usize),
+    resolver: &mut dyn Resolver,
+    limit: usize,
+) -> Vec<CallPath> {
+    let rose = |stack: &StackTotals| {
+        let rise = trend.stack_rise(stack, span);
+        (rise > 0).then_some(rise as u64)
+    };
+    paths_by(snapshot, row, resolver, limit, rose)
+}
+
+/// The row's call stacks, weighed by `amount`, largest first. Stacks it
+/// gives None are left out.
+fn paths_by(
+    snapshot: &HeapSnapshot,
+    row: &HeapRow,
+    resolver: &mut dyn Resolver,
+    limit: usize,
+    amount: impl Fn(&StackTotals) -> Option<u64>,
+) -> Vec<CallPath> {
     const MAX_FRAMES: usize = 40;
 
     let mut merged: HashMap<Vec<(String, String, u32)>, CallPath> = HashMap::new();
     for stack in &snapshot.stacks {
-        // For a function that freed everything again (a spike that went),
-        // its freed stacks are all there is to show.
-        if stack.pid != row.pid
-            || (stack.live_blocks == 0 && row.live_blocks > 0)
-            || is_virtual_alloc(stack) != row.virtual_alloc
-        {
+        if stack.pid != row.pid || is_virtual_alloc(stack) != row.virtual_alloc {
             continue;
         }
+        let Some(amount) = amount(stack) else {
+            continue;
+        };
         let (start, location) = blame(stack.pid, &stack.frames, resolver);
         if location.module != row.module || location.function != row.function {
             continue;
@@ -519,7 +551,7 @@ pub fn heap_call_paths(
                 frames,
                 inside: Vec::new(),
             })
-            .samples += stack.live_bytes;
+            .samples += amount;
     }
 
     let mut paths: Vec<CallPath> = merged.into_values().collect();
@@ -550,6 +582,13 @@ fn row_id(row: &HeapRow) -> RowId {
     )
 }
 
+fn stack_id(stack: &StackTotals) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (stack.pid, &stack.frames).hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Bytes held at the given seconds, oldest first. Seconds can be
 /// missing, for example while the window only measured; a value holds
 /// until the next one.
@@ -566,6 +605,22 @@ impl History {
             self.0.pop_front();
         }
         self.0.push_back((second, bytes));
+    }
+
+    /// Like `push`, but only when the value changed, for the many call
+    /// stacks that mostly stay the same. The last point from before
+    /// TREND_SECONDS stays as long as it still holds.
+    fn set(&mut self, second: usize, bytes: u64) {
+        while self
+            .0
+            .get(1)
+            .is_some_and(|(at, _)| at + TREND_SECONDS <= second)
+        {
+            self.0.pop_front();
+        }
+        if self.0.back().is_none_or(|(_, last)| *last != bytes) {
+            self.0.push_back((second, bytes));
+        }
     }
 
     /// What was held at `second`; nothing before the first point.
@@ -599,15 +654,18 @@ impl History {
 #[derive(Default)]
 pub struct HeapTrend {
     rows: HashMap<RowId, History>,
+    /// The same for each call stack, by a hash of its process and frames,
+    /// to tell which caller took a spike.
+    stacks: HashMap<u64, History>,
     total: History,
     /// The last second recorded.
     now: Option<usize>,
 }
 
 impl HeapTrend {
-    /// Adds what each row holds at `second`. Asking again for the same
-    /// second does nothing.
-    pub fn record(&mut self, second: usize, rows: &[HeapRow]) {
+    /// Adds what each row and call stack holds at `second`. Asking again
+    /// for the same second does nothing.
+    pub fn record(&mut self, second: usize, rows: &[HeapRow], stacks: &[StackTotals]) {
         if self.now == Some(second) {
             return;
         }
@@ -623,6 +681,14 @@ impl HeapTrend {
             kept.insert(id, history);
         }
         self.rows = kept;
+        let mut kept = HashMap::new();
+        for stack in stacks {
+            let id = stack_id(stack);
+            let mut history = self.stacks.remove(&id).unwrap_or_default();
+            history.set(second, stack.live_bytes);
+            kept.insert(id, history);
+        }
+        self.stacks = kept;
         self.total
             .push(second, rows.iter().map(|row| row.live_bytes).sum());
     }
@@ -642,6 +708,13 @@ impl HeapTrend {
                 .get(&row_id(row))
                 .map_or(0, |history| history.rise(span));
         }
+    }
+
+    /// How far one call stack rose during `span`.
+    pub fn stack_rise(&self, stack: &StackTotals, span: (usize, usize)) -> i64 {
+        self.stacks
+            .get(&stack_id(stack))
+            .map_or(0, |history| history.rise(span))
     }
 
     /// How far all rows together rose during `span`.
@@ -897,7 +970,7 @@ mod tests {
         let mut trend = HeapTrend::default();
         for second in 0..120 {
             let leak = 100 * (second as u64 + 1);
-            trend.record(second, &[held("Leak", leak), held("Cache", 5000)]);
+            trend.record(second, &[held("Leak", leak), held("Cache", 5000)], &[]);
         }
         let mut rows = [held("Leak", 12_000), held("Cache", 5000), held("New", 0)];
         trend.fill_growth(&mut rows, trend.last(GROWTH_SECONDS));
@@ -915,7 +988,7 @@ mod tests {
     fn memory_taken_after_recording_started_counts_as_growth() {
         let mut trend = HeapTrend::default();
         for second in 0..10 {
-            trend.record(second, &[held("Load", 800)]);
+            trend.record(second, &[held("Load", 800)], &[]);
         }
         let mut rows = [held("Load", 800)];
         trend.fill_growth(&mut rows, trend.last(GROWTH_SECONDS));
@@ -927,9 +1000,9 @@ mod tests {
     #[test]
     fn growth_spans_seconds_that_were_not_recorded() {
         let mut trend = HeapTrend::default();
-        trend.record(0, &[held("Leak", 1000)]);
-        trend.record(30, &[held("Leak", 2000)]);
-        trend.record(300, &[held("Leak", 9000)]);
+        trend.record(0, &[held("Leak", 1000)], &[]);
+        trend.record(30, &[held("Leak", 2000)], &[]);
+        trend.record(300, &[held("Leak", 9000)], &[]);
         let mut rows = [held("Leak", 9000)];
         trend.fill_growth(&mut rows, trend.last(GROWTH_SECONDS));
         assert_eq!(rows[0].growth, 7000);
@@ -946,7 +1019,7 @@ mod tests {
             } else {
                 0
             };
-            trend.record(second, &[held("Burst", burst), held("Cache", 5000)]);
+            trend.record(second, &[held("Burst", burst), held("Cache", 5000)], &[]);
         }
         let mut rows = [held("Burst", 0), held("Cache", 5000)];
         trend.fill_growth(&mut rows, (8, 14));
@@ -960,15 +1033,44 @@ mod tests {
     }
 
     #[test]
+    fn a_spike_is_traced_to_the_caller_that_took_it() {
+        let stack = |caller: u64, bytes: u64| StackTotals {
+            pid: 7,
+            frames: vec![0x1000, 0x2000, caller],
+            live_bytes: bytes,
+            live_blocks: u64::from(bytes > 0),
+            allocations: 1,
+        };
+        let mut trend = HeapTrend::default();
+        let mut snapshot = HeapSnapshot::default();
+        for second in 0..20 {
+            // Through main a little is kept; through Parser::Load a burst
+            // comes and goes.
+            let burst = if (5..8).contains(&second) { 50_000 } else { 0 };
+            snapshot.stacks = vec![stack(0x3000, 100), stack(0x4000, burst)];
+            let rows = heap_rows_with_freed(&snapshot, &Filter::default(), &mut FakeResolver);
+            trend.record(second, &rows, &snapshot.stacks);
+        }
+        let rows = build_heap_report(&snapshot, &Filter::default(), &mut FakeResolver);
+        let held = heap_call_paths(&snapshot, &rows[0], &mut FakeResolver, 5);
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].frames[1].function, "main");
+        let rose = heap_rise_paths(&snapshot, &rows[0], &trend, (3, 10), &mut FakeResolver, 5);
+        assert_eq!(rose.len(), 1);
+        assert_eq!(rose[0].samples, 50_000);
+        assert_eq!(rose[0].frames[1].function, "Parser::Load");
+    }
+
+    #[test]
     fn a_new_large_row_gets_a_trend_even_when_many_rows_are_followed() {
         let mut trend = HeapTrend::default();
         let small: Vec<HeapRow> = (0..MAX_TREND_ROWS)
             .map(|index| held(&format!("Small{index}"), 10))
             .collect();
-        trend.record(0, &small);
+        trend.record(0, &small, &[]);
         let mut rows = small.clone();
         rows.push(held("Leak", 1_000_000));
-        trend.record(1, &rows);
+        trend.record(1, &rows, &[]);
         let mut leak = [held("Leak", 1_000_000)];
         trend.fill_growth(&mut leak, trend.last(GROWTH_SECONDS));
         assert_eq!(leak[0].growth, 1_000_000);

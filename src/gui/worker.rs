@@ -15,7 +15,10 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::folders;
-use crate::memory::{GROWTH_SECONDS, HeapRow, HeapTrend, heap_call_paths, heap_rows_with_freed};
+use crate::memory::{
+    GROWTH_SECONDS, HeapRow, HeapSnapshot, HeapTrend, heap_call_paths, heap_rise_paths,
+    heap_rows_with_freed,
+};
 use crate::own::inside_text;
 use crate::profile::{
     CallPath, Filter, HISTORY_SECONDS, Location, Period, Row, StackFrame, Window, build_report,
@@ -553,16 +556,27 @@ impl Worker {
         }
         for _ in 0..seconds {
             self.step(system);
-            // What the heap held second by second, for picking a spike.
-            if system.heap_over_time()
-                && let Some(snapshot) = system.heap_snapshot()
-            {
-                let rows = heap_rows_with_freed(&snapshot, &self.heap_filter(), system);
-                self.heap_trend.record(self.window.next_second(), &rows);
+            if let Some(snapshot) = system.heap_snapshot() {
+                self.record_heap_trend(&snapshot, system);
             }
         }
         self.state.paused = true;
         self.state.recorded = true;
+    }
+
+    /// Keeps what the heap holds this second, for picking a spike later,
+    /// and gives the rows, freed ones included.
+    fn record_heap_trend(
+        &mut self,
+        snapshot: &HeapSnapshot,
+        system: &mut dyn System,
+    ) -> Vec<HeapRow> {
+        let rows = heap_rows_with_freed(snapshot, &self.heap_filter(), system);
+        if system.heap_over_time() {
+            self.heap_trend
+                .record(self.window.next_second(), &rows, &snapshot.stacks);
+        }
+        rows
     }
 
     /// What the recorded heap holds this second, for the memory chart.
@@ -836,6 +850,9 @@ impl Worker {
     fn update(&mut self, system: &mut dyn System) {
         if self.state.recording.is_some() {
             self.state.history_end = self.window.next_second();
+            if let Some(snapshot) = system.heap_snapshot() {
+                self.record_heap_trend(&snapshot, system);
+            }
             self.publish();
         } else {
             self.refresh(system);
@@ -903,16 +920,12 @@ impl Worker {
         let snapshot = system.heap_snapshot();
         match &snapshot {
             Some(snapshot) => {
-                let recorded = self.heap_filter();
                 self.state.heap_name = match (&self.following, self.state.heap_pid) {
                     (Some((program, _)), _) => program.clone(),
                     (None, Some(pid)) => system.process_name(pid),
                     (None, None) => String::new(),
                 };
-                let mut rows = heap_rows_with_freed(snapshot, &recorded, system);
-                if system.heap_over_time() {
-                    self.heap_trend.record(self.window.next_second(), &rows);
-                }
+                let mut rows = self.record_heap_trend(snapshot, system);
                 let span = self.heap_span();
                 self.heap_trend.fill_growth(&mut rows, span);
                 // Memory freed again still shows when it rose in the stretch.
@@ -995,12 +1008,29 @@ impl Worker {
                     ) {
                         hot = Some((row.file.clone(), row.line));
                         address = Some(row.address);
-                        paths = heap_call_paths(snapshot, row, system, CALL_PATHS_SHOWN)
+                        paths = if self.state.heap_by_growth {
+                            let span = self.heap_span();
+                            heap_rise_paths(
+                                snapshot,
+                                row,
+                                &self.heap_trend,
+                                span,
+                                system,
+                                CALL_PATHS_SHOWN,
+                            )
                             .into_iter()
                             .map(|path| {
-                                path_view(path, |bytes| format!("{} held", byte_size(bytes)))
+                                path_view(path, |bytes| format!("rose {}", byte_size(bytes)))
                             })
-                            .collect();
+                            .collect()
+                        } else {
+                            heap_call_paths(snapshot, row, system, CALL_PATHS_SHOWN)
+                                .into_iter()
+                                .map(|path| {
+                                    path_view(path, |bytes| format!("{} held", byte_size(bytes)))
+                                })
+                                .collect()
+                        };
                     }
                 }
                 View::Threads => {
