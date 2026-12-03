@@ -346,35 +346,40 @@ fn quote_argument(argument: &str) -> String {
     quoted
 }
 
-/// pdbtop.exe is built as a window program, so a double click opens no
-/// console. Started from a terminal, it writes to that terminal instead.
-/// Output that is already redirected to a file or pipe is left alone.
-pub fn use_parent_console() {
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::System::Console::{
-        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
-    };
+/// pdbtop.exe is a console program, so a terminal waits for it and shows
+/// its output. Started with a double click, Windows opens a console just
+/// for it; the window does not need that, so it is closed again.
+pub fn hide_own_console() {
+    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
 
-    // SAFETY: plain calls with constant arguments.
+    let mut processes = [0u32; 2];
+    // SAFETY: the list has room for the 2 ids passed as its length.
     unsafe {
-        let output = GetStdHandle(STD_OUTPUT_HANDLE);
-        if output.is_null() || output == INVALID_HANDLE_VALUE {
-            AttachConsole(ATTACH_PARENT_PROCESS);
+        if GetConsoleProcessList(processes.as_mut_ptr(), 2) == 1 {
+            FreeConsole();
         }
     }
 }
 
-/// The terminal view runs in a console window of its own. The shell does
-/// not wait for a window program, so sharing its console would mean both
-/// reading the same keys.
-pub fn open_own_console() {
-    use windows_sys::Win32::System::Console::{AllocConsole, FreeConsole};
+/// A crash in Windows code (an access violation, for example) otherwise
+/// ends the process without a word. Prints what happened before it ends.
+pub fn report_crashes() {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        EXCEPTION_POINTERS, SetUnhandledExceptionFilter,
+    };
 
-    // SAFETY: plain calls without arguments.
-    unsafe {
-        FreeConsole();
-        AllocConsole();
+    unsafe extern "system" fn report(info: *const EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: Windows passes a valid record for the exception.
+        let record = unsafe { &*(*info).ExceptionRecord };
+        eprintln!(
+            "pdbtop stopped: Windows exception 0x{:08x} at {:p}. Please report this with your Windows version (winver).",
+            record.ExceptionCode as u32, record.ExceptionAddress
+        );
+        // EXCEPTION_CONTINUE_SEARCH: let Windows end the process as usual.
+        0
     }
+    // SAFETY: `report` only reads the record Windows passes to it.
+    unsafe { SetUnhandledExceptionFilter(Some(report)) };
 }
 
 #[cfg(test)]
