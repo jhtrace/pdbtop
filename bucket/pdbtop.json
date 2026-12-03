@@ -1,0 +1,13 @@
+{
+    "version": "0.5.0",
+    "description": "Live view of the hottest functions on Windows, with source lines from your PDBs",
+    "homepage": "https://github.com/jhtrace/pdbtop",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/jhtrace/pdbtop/releases/download/v0.5.0/pdbtop-v0.5.0-x86_64-windows.zip",
+            "hash": "791508b50c163de66251eccf96a2ac3ce1d9ccb3894c595986db0acdad1f90b5"
+        }
+    },
+    "bin": "pdbtop.exe"
+}
