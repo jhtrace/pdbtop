@@ -1,7 +1,7 @@
 name: Release
 
 # Publish a release on GitHub (Releases > Draft a new release) and this
-# workflow builds pdbtop.exe and attaches it.
+# workflow builds pdbtop for Windows, Linux and macOS and attaches them.
 on:
   release:
     types: [published]
@@ -32,3 +32,41 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
         run: gh release upload $env:TAG "pdbtop-$env:TAG-x86_64-windows.zip" --clobber
+
+  unix:
+    strategy:
+      matrix:
+        include:
+          # 22.04 so the binary also runs on older glibc.
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            name: x86_64-linux
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            name: arm64-macos
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            name: x86_64-macos
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: |
+          rustup target add ${{ matrix.target }}
+          cargo build --release --target ${{ matrix.target }}
+
+      - name: Package
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          dir="pdbtop-$TAG-${{ matrix.name }}"
+          mkdir "$dir"
+          cp "target/${{ matrix.target }}/release/pdbtop" README.md LICENSE "$dir/"
+          tar czf "$dir.tar.gz" "$dir"
+
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" "pdbtop-$TAG-${{ matrix.name }}.tar.gz" --clobber

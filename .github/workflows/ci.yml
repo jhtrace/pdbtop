@@ -180,6 +180,12 @@ jobs:
       - name: Build
         run: cargo build --release
 
+      # Releases also ship an Intel build, made on this Apple silicon runner.
+      - name: Check the Intel build
+        run: |
+          rustup target add x86_64-apple-darwin
+          cargo check --release --target x86_64-apple-darwin
+
       - name: Build the busy test program
         run: |
           clang++ -std=c++17 -O2 -g -c -o tests/busy/busy.o tests/busy/busy.cpp
