@@ -12,8 +12,8 @@ use crate::folders;
 
 const GOOD: egui::Color32 = egui::Color32::from_rgb(0x89, 0xd1, 0x85);
 
-#[derive(Clone, Copy)]
-enum Kind {
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
     Symbols,
     Sources,
 }
@@ -123,6 +123,20 @@ impl App {
                 &mut self.source_input,
             ),
         };
+        // A list just changed here shows at once; the worker's copy
+        // catches up when it has handled the change.
+        let pending = match &self.pending_folders {
+            Some((pending_kind, pending)) if *pending_kind == kind => {
+                if pending == list {
+                    self.pending_folders = None;
+                    None
+                } else {
+                    Some(pending.clone())
+                }
+            }
+            _ => None,
+        };
+        let list = pending.as_ref().unwrap_or(list);
         let mut change = None;
         card(ui, |ui| {
             ui.label(RichText::new(title).size(15.0).color(TEXT_BRIGHT));
@@ -138,16 +152,18 @@ impl App {
                         Kind::Symbols => &model.symbol_files,
                         Kind::Sources => &model.source_files,
                     };
-                    let files = files.get(folder).copied().flatten();
-                    let (status, color) = match (files, kind) {
-                        (None, _) => ("folder not found".to_string(), WARNING),
-                        (Some(0), Kind::Symbols) if cfg!(windows) => {
+                    let (status, color) = match (files.get(folder).copied(), kind) {
+                        (None, _) => ("looking inside...".to_string(), TEXT_DIM),
+                        (Some(None), _) => ("folder not found".to_string(), WARNING),
+                        (Some(Some(0)), Kind::Symbols) if cfg!(windows) => {
                             ("no .pdb files found".to_string(), WARNING)
                         }
-                        (Some(0), _) => ("no files found".to_string(), WARNING),
-                        (Some(n), Kind::Symbols) if cfg!(windows) => (count(n, ".pdb file"), GOOD),
-                        (Some(n), Kind::Symbols) => (count(n, "file"), GOOD),
-                        (Some(n), Kind::Sources) => (count(n, "source file"), GOOD),
+                        (Some(Some(0)), _) => ("no files found".to_string(), WARNING),
+                        (Some(Some(n)), Kind::Symbols) if cfg!(windows) => {
+                            (count(n, ".pdb file"), GOOD)
+                        }
+                        (Some(Some(n)), Kind::Symbols) => (count(n, "file"), GOOD),
+                        (Some(Some(n)), Kind::Sources) => (count(n, "source file"), GOOD),
                     };
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button("Remove").clicked() {
@@ -213,6 +229,7 @@ impl App {
             },
         }
         self.folder_error = None;
+        self.pending_folders = Some((kind, list.clone()));
         self.send(match kind {
             Kind::Symbols => Command::SetSymbolFolders(list),
             Kind::Sources => Command::SetSourceFolders(list),
