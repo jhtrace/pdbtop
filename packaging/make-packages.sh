@@ -59,7 +59,7 @@ JSON
 cat > "$out/Formula/pdbtop.rb" <<RUBY
 # Written by packaging/make-packages.sh for each release.
 class Pdbtop < Formula
-  desc "Live view of the hottest functions, with source lines"
+  desc "Find the functions that use CPU, leak memory and wait, with source lines"
   homepage "$repo"
   version "$version"
   license "MIT"
@@ -158,7 +158,7 @@ cat > "$out/chocolatey/pdbtop.nuspec" <<XML
     <iconUrl>https://raw.githubusercontent.com/jhtrace/pdbtop/main/assets/icon.png</iconUrl>
     <tags>profiler performance etw pdb windows</tags>
     <summary>$description</summary>
-    <description>$description. Samples with ETW and shows CPU, memory by call stack, waits and threads in one window. Run pdbtop and pick a process.</description>
+    <description>$description. Samples with ETW and shows CPU, memory that keeps growing by call stack, waits and threads in one window. Run pdbtop and pick a process.</description>
     <releaseNotes>$repo/releases/tag/$tag</releaseNotes>
   </metadata>
   <files>
