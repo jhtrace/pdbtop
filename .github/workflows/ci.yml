@@ -165,6 +165,29 @@ jobs:
           Get-Content heap-notepad.txt
           Stop-Process -Id $notepad.Id -ErrorAction SilentlyContinue
 
+      - name: Record Notepad for the README
+        shell: pwsh
+        run: |
+          $notepad = Start-Process -FilePath notepad.exe -PassThru
+          Start-Sleep -Seconds 3
+          $rec = Start-Process -FilePath .\target\release\pdbtop.exe -ArgumentList "--pid", "$($notepad.Id)", "--heap", "--waits", "--seconds", "40", "--save", "notepad.pdbtop" -PassThru
+          Start-Sleep -Seconds 3
+          $shell = New-Object -ComObject WScript.Shell
+          for ($i = 0; $i -lt 30; $i++) {
+            $null = $shell.AppActivate($notepad.Id)
+            $shell.SendKeys("The quick brown fox jumps over the lazy dog {ENTER}")
+            if ($i % 6 -eq 3) {
+              $shell.SendKeys("^a^c{END}^v")
+            }
+            Start-Sleep -Milliseconds 900
+          }
+          $rec.WaitForExit()
+          Stop-Process -Id $notepad.Id -ErrorAction SilentlyContinue
+          $bytes = [IO.File]::ReadAllBytes("notepad.pdbtop")
+          Write-Output "RECORDING-BEGIN $($bytes.Length)"
+          [Convert]::ToBase64String($bytes) -split '(.{4000})' | Where-Object { $_ } | ForEach-Object { Write-Output "B64 $_" }
+          Write-Output "RECORDING-END"
+
       - name: Heap memory in the window
         shell: pwsh
         run: |
