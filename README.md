@@ -53,6 +53,28 @@ page and run `pdbtop` from a terminal (see [Linux](#linux) and
 
 To try it first without admin rights, run `pdbtop --demo`.
 
+## Install with a package manager
+
+```
+scoop bucket add pdbtop https://github.com/jhtrace/pdbtop
+scoop install pdbtop
+```
+
+```
+npm install -g pdbtop
+```
+
+```
+cargo install pdbtop
+```
+
+On macOS and Linux, with Homebrew:
+
+```
+brew tap jhtrace/pdbtop https://github.com/jhtrace/pdbtop
+brew install pdbtop
+```
+
 ## Try it on Notepad
 
 Every Windows machine has a program to try pdbtop on. Open Notepad, start

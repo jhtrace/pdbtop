@@ -8,6 +8,8 @@ repository = "https://github.com/jhtrace/pdbtop"
 readme = "README.md"
 keywords = ["profiler", "windows", "etw", "pdb", "performance"]
 categories = ["command-line-utilities", "development-tools::profiling"]
+# Leave the screenshots in docs/ out of the crate.
+include = ["/src", "/assets/icon.ico", "/assets/icon.png", "/build.rs", "/README.md", "/LICENSE"]
 
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }
