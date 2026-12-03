@@ -32,8 +32,8 @@ to the one it woke.</sub>
 - **Where memory jumps**: every heap and `VirtualAlloc` allocation with
   its call stack. Drag across the memory chart around a spike and the
   table shows which code's memory rose in it, even if it was freed again.
-  Save a recording of each version of your program to see which code
-  holds more in the new one.
+  Record each version of your program and `--compare` the two files to
+  see which functions hold more memory or use more CPU in the new one.
 - **From the program's first moment**: type a program's name and pdbtop
   waits for it to start, then records its CPU, memory and waits from
   there. This also works on Windows 10 versions that cannot add heap
@@ -199,6 +199,7 @@ pdbtop --name myapp --seconds 10    sample for 10 seconds, print a text report
 pdbtop --name myapp --seconds 60 --save run.pdbtop    record without a window, look later
 pdbtop --open run.pdbtop    open a saved recording
 pdbtop --open run.pdbtop --report    print a saved recording as a text report
+pdbtop --compare old.pdbtop new.pdbtop    what takes more memory or CPU than before
 pdbtop --list               list the running processes
 pdbtop mcp                  serve Claude Code and other MCP clients (see below)
 ```
@@ -313,9 +314,28 @@ rise by itself: the 5 seconds in which the heap rose the most, which code
 rose then, and its call stacks.
 
 **A new version that uses more memory.** Record the same work with each
-version and save it (`--save old.pdbtop`, `--save new.pdbtop`, or Save in
-the window), then open each file and compare the `HELD` and `ROSE` of the
-same functions. pdbtop does not put two recordings side by side yet.
+version, heap on, and save it (`--save old.pdbtop`, `--save new.pdbtop`,
+or Save in the window). Then:
+
+```
+pdbtop --compare old.pdbtop new.pdbtop
+```
+
+```
+Memory: at most 5.5 MB held at once before, 25.3 MB now (+19.8 MB). By function, the most each held at one time:
+
+    BEFORE        NOW     CHANGE  FUNCTION                                 SOURCE
+       0 B    12.0 MB   +12.0 MB  Image::Decode                            image.cpp:57
+    5.0 MB    12.5 MB    +7.5 MB  Cache::Insert                            cache.cpp:43
+  480.0 KB   800.0 KB  +320.0 KB  Parser::Parse                            parser.cpp:148
+```
+
+For each function it shows the most it held at one time in each
+recording, freed again or not, the one that grew the most first. CPU is
+compared the same way, as each function's share of the program's CPU
+time. Functions are matched by name, as addresses change from one build
+to the next. Files saved before 0.7 have no heap second by second, so for
+those it compares what was held at the end.
 
 The function shown is the first frame that is your code: `malloc`,
 `operator new`, `HeapAlloc` and the standard library's containers are
@@ -444,6 +464,7 @@ apply to every recording. The tools:
 | `list_processes` | Running processes, id and name, optionally filtered by name. |
 | `record` | Records a pid or a program for 1 to 300 seconds and returns the text report: CPU by function, and with `heap` the memory still held at the end and the steepest rise during the recording, by call stack, with `waits` where threads waited and who woke them. `next_start` waits for the program to start and records it from its first moment. `save` also writes a `.pdbtop` file. |
 | `read_recording` | The same report for a saved `.pdbtop` file. |
+| `compare_recordings` | Compares two `.pdbtop` files, old and new, as `--compare` does. |
 
 Then ask, for example, "record myapp.exe with heap for 60 seconds while I
 open a big file, and find what makes the memory jump". Every tool runs pdbtop itself with options

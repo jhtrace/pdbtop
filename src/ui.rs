@@ -935,7 +935,7 @@ fn file_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
-fn source_text(file: &Option<String>, line: u32) -> String {
+pub fn source_text(file: &Option<String>, line: u32) -> String {
     match file {
         Some(file) => format!("{}:{}", file_name(file), line),
         None => String::new(),
@@ -971,7 +971,7 @@ pub fn byte_change(bytes: i64) -> String {
 }
 
 /// Shortens text to `width` characters for the plain text table.
-fn cut(text: &str, width: usize) -> String {
+pub fn cut(text: &str, width: usize) -> String {
     if text.chars().count() <= width {
         return text.to_string();
     }
