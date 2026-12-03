@@ -105,6 +105,27 @@ jobs:
           if ($first -notmatch "keep_buffers") { throw "expected keep_buffers to hold the most memory, got: $first" }
           if (-not ($lines | Where-Object { $_ -match "^\s+WAITED\s" })) { throw "no waits table in the report" }
 
+      - name: Record through pdbtop mcp, as Claude Code would
+        shell: pwsh
+        run: |
+          $busy = Start-Process -FilePath tests\busy\busy.exe -ArgumentList 30 -PassThru
+          Start-Sleep -Seconds 2
+          $calls = @(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}',
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}',
+            '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_processes","arguments":{"filter":"busy"}}}',
+            ('{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"record","arguments":{"pid":' + $busy.Id + ',"seconds":5,"top":5}}}')
+          )
+          $replies = $calls | .\target\release\pdbtop.exe mcp
+          Stop-Process -Id $busy.Id -ErrorAction SilentlyContinue
+          $replies
+          $answers = $replies | ForEach-Object { $_ | ConvertFrom-Json }
+          if ($answers.Count -ne 3) { throw "expected 3 answers, got $($answers.Count)" }
+          if ($answers[1].result.content[0].text -notmatch "busy.exe") { throw "list_processes did not list busy.exe" }
+          $report = $answers[2].result
+          if ($report.isError) { throw "record failed: $($report.content[0].text)" }
+          if ($report.content[0].text -notmatch "busy.cpp:\d+") { throw "no source line in the record report" }
+
       - name: Heap recording started late, and from a program's next start
         shell: pwsh
         run: |

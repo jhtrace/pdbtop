@@ -36,6 +36,9 @@ to the one it woke.</sub>
   which waits, and which wakes which.
 - **Any stretch of time**: drag across the chart to see only those
   seconds, or save the recording and open it later on another machine.
+- **Works with Claude Code**: `pdbtop mcp` lets Claude record your
+  program, read the hot and leaking call stacks, open the source lines
+  and fix them.
 
 ## Quick start
 
@@ -184,6 +187,9 @@ pdbtop --tui --name myapp --heap    also show which call stacks hold heap memory
 pdbtop --name myapp --seconds 10    sample for 10 seconds, print a text report
 pdbtop --name myapp --seconds 60 --save run.pdbtop    record without a window, look later
 pdbtop --open run.pdbtop    open a saved recording
+pdbtop --open run.pdbtop --report    print a saved recording as a text report
+pdbtop --list               list the running processes
+pdbtop mcp                  serve Claude Code and other MCP clients (see below)
 pdbtop --name myapp --next-start    wait for myapp.exe to start, record everything
 ```
 
@@ -372,6 +378,49 @@ pdbtop --name myapp --heap --waits --seconds 60 --save run.pdbtop
 A file holds at most ten minutes, so `--save` takes `--seconds 600` or
 less. `Reset` and `Record` in the window also start what Save writes
 again from that moment.
+
+## Claude Code and other MCP clients
+
+`pdbtop mcp` is a Model Context Protocol server. With it, Claude Code can
+record your program and read where it spends CPU, which call stacks hold
+memory that was never freed, and where threads wait, each with its source
+file and line, then open that code and change it.
+
+Add it to Claude Code from an administrator terminal (recording needs
+admin rights, and the server runs with the rights of the terminal that
+started Claude Code):
+
+```
+claude mcp add pdbtop -- C:\tools\pdbtop.exe mcp --symbols C:\build\out --source C:\src\myapp
+```
+
+or in `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "pdbtop": {
+      "command": "C:\\tools\\pdbtop.exe",
+      "args": ["mcp", "--symbols", "C:\\build\\out", "--source", "C:\\src\\myapp"]
+    }
+  }
+}
+```
+
+`--symbols`, `--source` and `--source-map` work as on the command line and
+apply to every recording. The tools:
+
+| Tool | What it does |
+| --- | --- |
+| `list_processes` | Running processes, id and name, optionally filtered by name. |
+| `record` | Records a pid or a program for 1 to 300 seconds and returns the text report: CPU by function, and with `heap` the memory still held at the end by call stack, with `waits` where threads waited and who woke them. `next_start` waits for the program to start and records it from its first moment. `save` also writes a `.pdbtop` file. |
+| `read_recording` | The same report for a saved `.pdbtop` file. |
+
+Then ask, for example, "record myapp.exe with heap for 60 seconds while I
+use it, and fix what leaks". Every tool runs pdbtop itself with options
+it checks first: process ids, program names, numbers, existing folders,
+and only `.pdbtop` files to read or write. Nothing else is run, and no
+setting changes beyond what `--next-start` already does.
 
 ## Symbols
 

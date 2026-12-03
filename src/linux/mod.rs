@@ -3,6 +3,8 @@
 mod elf;
 mod perf;
 mod procfs;
+
+pub use procfs::list as running_processes;
 mod record;
 mod symbols;
 mod unwind;
