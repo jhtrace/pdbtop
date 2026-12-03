@@ -130,18 +130,38 @@ pub fn print_report(system: &mut dyn System, options: &Options, seconds: u64, to
         std::thread::sleep(WAITS_SETTLE);
         take_waits(system, &mut waits);
     }
+    print_reports(&window, waits.as_ref(), system, options, top);
+}
 
+/// The text report of a saved recording, read all at once.
+pub fn print_recording_report(system: &mut dyn System, options: &Options, top: usize) {
+    let mut window = Window::new(Period::All);
+    let mut waits: Option<WaitWindow> = None;
+    for _ in 0..system.replay_seconds() {
+        window.push(system.take_tick());
+        take_waits(system, &mut waits);
+    }
+    print_reports(&window, waits.as_ref(), system, options, top);
+}
+
+fn print_reports(
+    window: &Window,
+    waits: Option<&WaitWindow>,
+    system: &mut dyn System,
+    options: &Options,
+    top: usize,
+) {
     if let Some(note) = system.sampling_note() {
         eprintln!("{note}");
     }
-    print_cpu_report(&window, system, options, top);
+    print_cpu_report(window, system, options, top);
     if let Some(snapshot) = system.heap_snapshot() {
         println!();
         print_heap_report(&snapshot, system, options, top);
     }
     if let Some(waits) = waits {
         println!();
-        print_wait_report(&waits, system, options, top);
+        print_wait_report(waits, system, options, top);
     }
 }
 

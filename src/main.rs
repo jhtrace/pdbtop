@@ -7,6 +7,7 @@ mod events;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod folders;
 mod gui;
+mod mcp;
 mod memory;
 mod own;
 mod profile;
@@ -92,6 +93,11 @@ struct Args {
     #[arg(long)]
     next_start: bool,
 
+    /// With --next-start: give up when the program has not started after
+    /// this many seconds.
+    #[arg(long, value_name = "SECONDS", requires = "next_start")]
+    start_timeout: Option<u64>,
+
     /// Use the terminal screen instead of the window.
     #[arg(long)]
     tui: bool,
@@ -108,6 +114,15 @@ struct Args {
     /// Open a recording saved with --save or the window's Save button.
     #[arg(long, value_name = "FILE")]
     open: Option<std::path::PathBuf>,
+
+    /// With --open: print the recording as a text report instead of
+    /// opening the window.
+    #[arg(long, requires = "open")]
+    report: bool,
+
+    /// Print the running processes, id and name, and exit.
+    #[arg(long)]
+    list: bool,
 }
 
 fn main() -> ExitCode {
@@ -120,8 +135,13 @@ fn main() -> ExitCode {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
-    let args = Args::parse();
-    match run(args) {
+    // `pdbtop mcp` serves Claude Code and other MCP clients.
+    let result = if std::env::args().nth(1).as_deref() == Some("mcp") {
+        mcp::serve(std::env::args().skip(2).collect())
+    } else {
+        run(Args::parse())
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("pdbtop: {message}");
@@ -131,6 +151,33 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> Result<(), String> {
+    if args.list {
+        for (pid, name) in running_processes()? {
+            println!("{pid:>7}  {name}");
+        }
+        return Ok(());
+    }
+    if let Some(path) = &args.open
+        && args.report
+    {
+        let mut replay = capture::Replay::open(path)?;
+        if replay.has_heap() {
+            replay.start_heap(&[])?;
+        }
+        let options = Options {
+            filter: Filter {
+                pid: args.pid.or(replay.pid()),
+                name: args.name.clone(),
+            },
+            period: Period::All,
+            source_map: SourceMap::new(
+                &args.source_map,
+                folder_args("--source", &args.source_folders)?,
+            )?,
+        };
+        ui::print_recording_report(&mut replay, &options, args.top);
+        return Ok(());
+    }
     if args.save.is_some() && args.seconds.is_none() {
         return Err(
             "--save records without a window, so it needs --seconds. In the window, use Save."
@@ -259,6 +306,15 @@ fn start_profiler(_symbol_folders: &[String]) -> Result<Box<dyn System>, String>
     Err("pdbtop does not support this system yet. Try --demo to see the window.".to_string())
 }
 
+fn running_processes() -> Result<Vec<(u32, String)>, String> {
+    #[cfg(windows)]
+    return Ok(windows::running_processes());
+    #[cfg(target_os = "linux")]
+    return Ok(linux::running_processes());
+    #[allow(unreachable_code)]
+    Err("Listing processes is not available on this system yet.".to_string())
+}
+
 fn period(args: &Args) -> Period {
     match args.window {
         Some(seconds) => Period::Last(seconds as usize),
@@ -338,7 +394,14 @@ fn record_next_start(
     system.start_heap(&[])?;
     system.start_waits_for(&program)?;
     eprintln!("Waiting for {program} to start...");
+    let waited = std::time::Instant::now();
     let pid = loop {
+        if args
+            .start_timeout
+            .is_some_and(|limit| waited.elapsed().as_secs() >= limit)
+        {
+            return Err(format!("{program} did not start within the time given."));
+        }
         std::thread::sleep(std::time::Duration::from_millis(100));
         let started = windows::find_pids(&program)
             .into_iter()
