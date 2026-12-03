@@ -27,6 +27,13 @@ pub use worker::{Settings, Start};
 const ROW_HEIGHT: f32 = 22.0;
 const CHART_HEIGHT: f32 = 84.0;
 
+/// The shortest time between two frames. Moving the mouse asks for a new
+/// frame on every move; nobody reads a profiler at 60 frames a second.
+const FRAME_GAP: Duration = Duration::from_millis(33);
+/// Without a graphics card every frame is drawn by the CPU, which on a
+/// one-CPU VM took most of it while the mouse moved.
+const SOFTWARE_FRAME_GAP: Duration = Duration::from_millis(66);
+
 pub fn run(start: Start, settings: Settings) -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -44,7 +51,14 @@ pub fn run(start: Start, settings: Settings) -> Result<(), String> {
         Box::new(move |cc| {
             theme::load_fonts(&cc.egui_ctx);
             theme::apply(&cc.egui_ctx);
-            Ok(Box::new(App::new(cc.egui_ctx.clone(), start, settings)))
+            let frame_gap = if software_drawing(cc) {
+                SOFTWARE_FRAME_GAP
+            } else {
+                FRAME_GAP
+            };
+            let mut app = App::new(cc.egui_ctx.clone(), start, settings);
+            app.frame_gap = frame_gap;
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| format!("could not open the window: {e}"))
@@ -105,6 +119,22 @@ mod gpu {
     }
 }
 
+/// True when the CPU draws the window: Direct3D's WARP, or no graphics
+/// card at all.
+fn software_drawing(cc: &eframe::CreationContext) -> bool {
+    #[cfg(windows)]
+    {
+        cc.wgpu_render_state.as_ref().is_none_or(|state| {
+            state.adapter.get_info().device_type == eframe::wgpu::DeviceType::Cpu
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cc;
+        false
+    }
+}
+
 /// The window and taskbar icon. The exe also carries it as a resource
 /// (see build.rs) for Explorer.
 fn icon() -> egui::IconData {
@@ -127,6 +157,8 @@ struct App {
     /// The program last caught after waiting for it, and when the window
     /// first showed that, so the notice can go away after a while.
     caught_shown: Option<((String, u32), Instant)>,
+    frame_gap: Duration,
+    last_frame: Instant,
     symbol_input: String,
     source_input: String,
     folder_error: Option<String>,
@@ -164,6 +196,8 @@ impl App {
             list_hovered: false,
             picking: None,
             caught_shown: None,
+            frame_gap: FRAME_GAP,
+            last_frame: Instant::now(),
             symbol_input: String::new(),
             source_input: String::new(),
             folder_error: None,
@@ -185,6 +219,12 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        // Input that arrives meanwhile waits for the next frame, so
+        // nothing is lost, only drawn less often.
+        if let Some(rest) = self.frame_gap.checked_sub(self.last_frame.elapsed()) {
+            std::thread::sleep(rest);
+        }
+        self.last_frame = Instant::now();
         let model = self.model.lock().unwrap_or_else(|p| p.into_inner()).clone();
 
         if let Some(start) = model.recording {
@@ -552,7 +592,7 @@ impl App {
             })
             .show(ui, |ui| {
                 if let Some(program) = &model.waiting_for {
-                    self.waiting_screen(ui, program);
+                    self.waiting_screen(ui, program, model);
                     return;
                 }
                 self.caught_banner(ui, model);
@@ -789,10 +829,11 @@ impl App {
             return;
         };
         let process = model.processes.iter().find(|p| p.pid == heap_pid);
-        let name = process.map_or("process", |p| p.name.as_str());
+        let name = model.heap_name.as_str();
         let bits = match process {
             Some(p) if p.is_32_bit => ", 32-bit",
-            _ => "",
+            Some(_) => "",
+            None => ", exited",
         };
         ui.horizontal(|ui| {
             ui.label(
@@ -945,7 +986,7 @@ impl App {
 
     /// While waiting for a program to start: only that, with a way to
     /// stop waiting. Nothing can be recorded until the program runs.
-    fn waiting_screen(&self, ui: &mut Ui, program: &str) {
+    fn waiting_screen(&self, ui: &mut Ui, program: &str, model: &Model) {
         ui.add_space(ui.available_height() / 4.0);
         ui.vertical_centered(|ui| {
             ui.add(egui::Spinner::new().size(40.0).color(ACCENT));
@@ -963,6 +1004,19 @@ impl App {
                 )
                 .color(TEXT_DIM),
             );
+            // What could not be set up is lost once the program starts.
+            for (what, error) in [
+                ("Heap memory", &model.heap_error),
+                ("Waits", &model.wait_error),
+            ] {
+                if let Some(error) = error {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!("{what} will not be recorded: {error}"))
+                            .color(WARNING),
+                    );
+                }
+            }
             ui.add_space(16.0);
             if pressed(ui.button("Cancel")) {
                 self.send(Command::WaitForStart(None));
