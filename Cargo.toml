@@ -1,6 +1,6 @@
 [package]
 name = "pdbtop"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 description = "Live view of the hottest functions on Windows, with source lines from your PDBs"
 license = "MIT"

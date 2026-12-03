@@ -2,7 +2,7 @@
 # Writes the Scoop, Homebrew, winget, Chocolatey and npm packages for one
 # release, from the four archives the release workflow attaches.
 #
-#   packaging/make-packages.sh v0.4.1 release-files out
+#   packaging/make-packages.sh v0.5.0 release-files out
 #
 # Run it from the top of the repository.
 set -euo pipefail
