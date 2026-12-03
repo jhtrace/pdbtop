@@ -1,0 +1,189 @@
+name: Publish packages
+
+# Puts a release on Scoop, Homebrew, winget, Chocolatey, npm and crates.io.
+# The release workflow runs this once the builds are attached. To run it
+# again for a release: Actions > Publish packages > Run workflow.
+#
+# Each registry is skipped while its secret is not set. See
+# packaging/README.md for the secrets.
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+    secrets:
+      CARGO_REGISTRY_TOKEN:
+      NPM_TOKEN:
+      CHOCOLATEY_API_KEY:
+      WINGET_TOKEN:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, for example v0.4.1
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download the release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir release-files
+
+      - name: Write the packages
+        env:
+          TAG: ${{ inputs.tag }}
+        run: packaging/make-packages.sh "$TAG" release-files packages
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: packages
+
+  # Scoop and Homebrew read their files from this repository.
+  scoop-and-homebrew:
+    needs: prepare
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: packages
+
+      - name: Commit to main
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          mkdir -p bucket Formula
+          cp packages/bucket/pdbtop.json bucket/
+          cp packages/Formula/pdbtop.rb Formula/
+          git add bucket Formula
+          if git diff --cached --quiet; then
+            echo "Scoop and Homebrew are already at $TAG"
+            exit 0
+          fi
+          git -c user.name=jhtrace -c user.email=223092566+jhtrace@users.noreply.github.com \
+            commit -m "Scoop and Homebrew: pdbtop $TAG"
+          for attempt in 1 2 3; do
+            git pull --rebase origin main && git push origin HEAD:main && exit 0
+            sleep 10
+          done
+          exit 1
+
+  crates-io:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+
+      # Build the crate first, without the token, so no build script ever
+      # sees it.
+      - name: Check the crate builds
+        run: cargo package --locked
+
+      - name: Publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::notice::CARGO_REGISTRY_TOKEN is not set, skipping crates.io"
+            exit 0
+          fi
+          cargo publish --locked --no-verify
+
+  npm:
+    needs: prepare
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # for npm provenance
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: packages
+
+      - name: Publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "::notice::NPM_TOKEN is not set, skipping npm"
+            exit 0
+          fi
+          chmod +x packages/npm/pdbtop-linux-x64/pdbtop packages/npm/pdbtop-darwin-*/pdbtop
+          # The binaries first, so pdbtop never points at a missing one.
+          for name in pdbtop-win32-x64 pdbtop-linux-x64 pdbtop-darwin-arm64 pdbtop-darwin-x64 pdbtop; do
+            npm publish "./packages/npm/$name" --access public --provenance --ignore-scripts
+          done
+
+  chocolatey:
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: packages
+
+      - name: Publish
+        shell: pwsh
+        env:
+          CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
+        run: |
+          if (-not $env:CHOCOLATEY_API_KEY) {
+            "::notice::CHOCOLATEY_API_KEY is not set, skipping Chocolatey"
+            exit 0
+          }
+          choco pack packages\chocolatey\pdbtop.nuspec --outputdirectory packages\chocolatey
+          $package = Get-Item packages\chocolatey\*.nupkg
+          choco push $package.FullName --source https://push.chocolatey.org/ --api-key $env:CHOCOLATEY_API_KEY
+
+  # Opens a pull request on microsoft/winget-pkgs from the token owner's
+  # fork, with komac.
+  winget:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: packages
+
+      - name: Submit
+        env:
+          GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          if [ -z "$GITHUB_TOKEN" ]; then
+            echo "::notice::WINGET_TOKEN is not set, skipping winget"
+            exit 0
+          fi
+          curl -sSfL -o komac.tar.gz \
+            https://github.com/russellbanks/Komac/releases/download/v2.17.2/komac-2.17.2-x86_64-unknown-linux-gnu.tar.gz
+          echo "b03b020eec98acfb0b53e284a6e21815b884be33de6785b97e7a120f0e748966  komac.tar.gz" | sha256sum -c -
+          tar xzf komac.tar.gz komac
+          ./komac submit packages/winget --yes
