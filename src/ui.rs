@@ -90,6 +90,12 @@ pub trait System: Resolver {
     fn set_paused(&mut self, _paused: bool) {}
     /// After Reset, what is saved starts again from now.
     fn restart_tape(&mut self) {}
+    /// Asks Windows to trace the heap of every new start of this process's
+    /// program, for when heap events of a running process do not arrive.
+    /// Returns the program name. Undone when the system is dropped.
+    fn trace_heap_from_start(&mut self, _pid: u32) -> Result<String, String> {
+        Err("Only on Windows.".to_string())
+    }
 }
 
 pub struct Options {
@@ -309,6 +315,13 @@ fn print_heap_report(
             "No heap allocations held ({} heap events, {} with a call stack).",
             snapshot.events, snapshot.stacks_matched
         );
+        if snapshot.events == 0 {
+            println!(
+                "Some Windows 10 versions do not pass heap recording on to a program that is \
+                 already running. The window can record the program from its next start \
+                 instead: Heap memory tab, \"Record ... from its next start\"."
+            );
+        }
         return;
     };
     println!();

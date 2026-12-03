@@ -77,6 +77,9 @@ pub enum Command {
     SetSymbolFolders(Vec<PathBuf>),
     SetSourceFolders(Vec<PathBuf>),
     TrackHeap(bool),
+    /// Heap events of the running process do not arrive: have Windows
+    /// trace the program from its next start, and record that start.
+    HeapFromStart,
     TrackWaits(bool),
     Pause(bool),
     /// Start or stop measuring without showing anything until the end.
@@ -215,6 +218,10 @@ pub struct Model {
     pub heap_error: Option<String>,
     /// Why the heap table is empty, once it has been for a while.
     pub heap_note: Option<String>,
+    /// Recording has run a while and no heap event has arrived at all.
+    pub heap_silent: bool,
+    /// The program waited for after HeapFromStart, until it starts again.
+    pub heap_waiting: Option<String>,
 
     pub wait_rows: Vec<WaitRow>,
     /// The process whose waits are being recorded.
@@ -280,6 +287,7 @@ pub fn spawn(
             frame_for: None,
             heap_started: Instant::now(),
             heap_protected: false,
+            heap_restart: None,
             folder_files: Arc::default(),
             names: HashMap::new(),
             thread_names: HashMap::new(),
@@ -413,6 +421,9 @@ struct Worker {
     frame_for: Option<(RowKey, u64)>,
     heap_started: Instant,
     heap_protected: bool,
+    /// After HeapFromStart: the program, and its processes running then.
+    /// A new process of it gets picked and recorded.
+    heap_restart: Option<(String, Vec<u32>)>,
     /// Files counted in each folder, filled in by a thread of its own so
     /// that a big folder does not hold up the window.
     folder_files: Arc<Mutex<FolderFiles>>,
@@ -591,6 +602,11 @@ impl Worker {
                 state.heap_error = None;
                 state.heap_pid = None;
                 state.heap_note = None;
+                state.heap_silent = false;
+                if !on {
+                    state.heap_waiting = None;
+                    self.heap_restart = None;
+                }
                 system.stop_heap();
                 if on && let Some(pid) = state.selected {
                     match system.start_heap(&[pid]) {
@@ -598,6 +614,23 @@ impl Worker {
                             state.heap_pid = Some(pid);
                             self.heap_started = Instant::now();
                             self.heap_protected = system.is_protected(pid);
+                        }
+                        Err(error) => state.heap_error = Some(error),
+                    }
+                }
+            }
+            Command::HeapFromStart => {
+                if let Some(pid) = state.heap_pid {
+                    match system.trace_heap_from_start(pid) {
+                        Ok(program) => {
+                            let running = self
+                                .names
+                                .iter()
+                                .filter(|(_, name)| **name == program)
+                                .map(|(pid, _)| *pid)
+                                .collect();
+                            state.heap_waiting = Some(program.clone());
+                            self.heap_restart = Some((program, running));
                         }
                         Err(error) => state.heap_error = Some(error),
                     }
@@ -724,6 +757,7 @@ impl Worker {
         self.update_symbol_status();
         self.state.sampling_note = system.sampling_note();
         self.forget_reused_pids(system);
+        self.pick_restarted_program(system);
         self.state.processes = process_rows(&self.window, system);
         self.state.selected_name = self.state.selected.map(|pid| system.process_name(pid));
         self.state.private_bytes = self
@@ -738,6 +772,8 @@ impl Worker {
                 self.state.heap_rows = build_heap_report(snapshot, &Filter::default(), system);
                 self.state.heap_held = self.state.heap_rows.iter().map(|r| r.live_bytes).sum();
                 self.state.heap_dropped = snapshot.dropped;
+                self.state.heap_silent =
+                    snapshot.events == 0 && self.heap_started.elapsed().as_secs() >= 5;
                 self.state.heap_note = self.state.heap_rows.is_empty().then(|| {
                     heap_note(&HeapProgress {
                         seconds: self.heap_started.elapsed().as_secs(),
@@ -965,6 +1001,25 @@ impl Worker {
             .collect();
         links.sort_by_key(|link| std::cmp::Reverse(link.stats.total));
         self.state.wake_links = links;
+    }
+
+    /// After HeapFromStart, picks the first new process of that program and
+    /// records its heap, which Windows now traces from its start.
+    fn pick_restarted_program(&mut self, system: &mut dyn System) {
+        let Some((program, running)) = &self.heap_restart else {
+            return;
+        };
+        let started = self
+            .names
+            .iter()
+            .find(|(pid, name)| *name == program && !running.contains(pid))
+            .map(|(pid, _)| *pid);
+        if let Some(pid) = started {
+            self.heap_restart = None;
+            self.state.heap_waiting = None;
+            self.apply(Command::SelectProcess(Some(pid)), system);
+            self.apply(Command::TrackHeap(true), system);
+        }
     }
 
     /// A process id that now belongs to a program with another name was

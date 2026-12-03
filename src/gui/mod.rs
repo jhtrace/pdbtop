@@ -737,11 +737,50 @@ impl App {
         if rows.is_empty() {
             let note = model.heap_note.as_deref();
             empty_note(ui, note.unwrap_or("Waiting for the first allocations..."));
+            self.heap_from_start(ui, model, name);
             return;
         }
         if let Some(key) = table(ui, "heap", &columns, &rows, model.row.as_ref()) {
             self.send(Command::SelectRow(Some(key)));
         }
+    }
+
+    /// When no heap event arrives at all, offers to record the program
+    /// from its next start, which works on every Windows 10.
+    fn heap_from_start(&mut self, ui: &mut Ui, model: &Model, name: &str) {
+        if model.opened.is_some() {
+            return;
+        }
+        ui.add_space(10.0);
+        indented(ui, |ui| {
+            if let Some(program) = &model.heap_waiting {
+                ui.label(
+                    RichText::new(format!(
+                        "Waiting for {program} to start again. Close it and open it; \
+                         pdbtop picks the new one and records its heap from the start."
+                    ))
+                    .color(HEAP),
+                );
+            } else if model.heap_silent {
+                ui.label(
+                    RichText::new(
+                        "Some Windows 10 versions do not pass heap recording on to a \
+                         program that is already running. Windows can trace the program \
+                         from its next start instead. pdbtop turns that on now and turns \
+                         it off when it closes.",
+                    )
+                    .color(TEXT_DIM),
+                );
+                ui.add_space(6.0);
+                let button = egui::Button::new(
+                    RichText::new(format!("Record {name} from its next start")).color(TEXT_BRIGHT),
+                )
+                .fill(ACCENT);
+                if ui.add(button).clicked() {
+                    self.send(Command::HeapFromStart);
+                }
+            }
+        });
     }
 
     fn waits_area(&mut self, ui: &mut Ui, model: &Model) {
