@@ -1,18 +1,55 @@
-# pdbtop
+<p align="center">
+  <img src="docs/banner.png" alt="pdbtop: which of your functions use the CPU right now, and on which line?" width="100%">
+</p>
 
-`top` for the functions in your programs.
+<p align="center">
+  <a href="https://github.com/jhtrace/pdbtop/releases/latest"><img src="https://img.shields.io/github/v/release/jhtrace/pdbtop?color=f5a742" alt="Latest release"></a>
+  <a href="https://github.com/jhtrace/pdbtop/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/jhtrace/pdbtop/ci.yml?branch=main&label=CI" alt="CI status"></a>
+  <img src="https://img.shields.io/badge/Windows-x64-4fd8ef" alt="Windows x64">
+  <img src="https://img.shields.io/badge/Linux%20%7C%20macOS-CPU%20view-ad9bff" alt="Linux and macOS: CPU view">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
+</p>
 
-pdbtop samples every CPU about 1000 times a second and shows, live, which
-functions are using the CPU right now, with the source file and line from
-your PDBs. No recording step, no trace files, nothing to open afterwards.
+pdbtop is `top` for the functions in your programs. It samples every CPU
+about 1000 times a second and shows, live, which of your functions use the
+CPU, which hold memory and where your threads wait, with the source file
+and line from your PDBs. No trace files, nothing to install: one exe that
+you double-click.
 
-It is one exe with nothing to install. Double-click it, pick your process
-on the left, and click a function to see the call stacks that led there
-and the hot line in your source.
+<p align="center">
+  <img src="docs/window.png" alt="CPU view: the hottest functions, the call stacks that led there and the hot line" width="100%">
+</p>
 
-![CPU view: the hottest functions, the call stacks that led there and the hot line](docs/window.png)
+## Key capabilities
 
-<sub>All screenshots use `pdbtop --demo`, which shows made-up data.</sub>
+- **Live, from the first second**: no recording step and nothing to open
+  afterwards. Pick your process on the left and the table fills in.
+- **Your code, not Windows**: time spent in `ntdll.dll`, `KernelBase.dll`
+  or the C runtime is counted under the function of yours that called it,
+  with the source line of that call.
+- **Who holds memory**: every heap allocation with its call stack, and a
+  running total of what each one still holds.
+- **Where threads wait**: locks, condition variables, sleeps and file I/O,
+  and for each wait the code that woke the thread.
+- **A map of your threads**: a turning 3D picture of which thread runs,
+  which waits, and which wakes which.
+- **Any stretch of time**: drag across the chart to see only those
+  seconds, or save the recording and open it later on another machine.
+
+## Quick start
+
+1. Download `pdbtop-<version>-x86_64-windows.zip` from the
+   [latest release](https://github.com/jhtrace/pdbtop/releases/latest)
+   and unzip it.
+2. Double-click `pdbtop.exe`. It asks to restart as administrator, which
+   kernel sampling needs.
+3. Pick your process on the left. Add the folder with your PDBs on the
+   folders page if they are not next to the exe.
+
+To try it first without admin rights, run `pdbtop --demo`.
+<sub>All screenshots on this page use `--demo`, which shows made-up data.</sub>
+
+## A closer look
 
 ### Which code holds memory
 
