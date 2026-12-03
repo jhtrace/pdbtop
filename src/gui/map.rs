@@ -121,11 +121,7 @@ impl ThreadMap {
 
         // Exited threads leave the picture and wait in a corner, so the
         // live ones are easy to see.
-        let (balls, exited): (Vec<Ball>, Vec<Ball>) =
-            balls(rows, links).into_iter().partition(|b| {
-                b.row
-                    .is_none_or(|index| rows[index].state != ThreadState::Exited)
-            });
+        let (balls, exited) = balls(rows, links);
         let all_links = links;
         let links: Vec<&WakeLink> = links
             .iter()
@@ -397,28 +393,31 @@ impl Camera {
     }
 }
 
-/// The threads to draw: the process's own, then threads of other
-/// processes that woke them.
-fn balls(rows: &[ThreadRow], links: &[WakeLink]) -> Vec<Ball> {
-    let mut balls: Vec<Ball> = rows
+/// The threads to draw: the process's own live ones, then threads of
+/// other processes that woke them. Exited threads come back apart.
+fn balls(rows: &[ThreadRow], links: &[WakeLink]) -> (Vec<Ball>, Vec<Ball>) {
+    let ball = |(index, row): (usize, &ThreadRow)| Ball {
+        tid: row.tid,
+        label: row.label(),
+        doing: row.doing.clone(),
+        cpu_percent: row.cpu_percent,
+        color: state_color(row.state),
+        locked: row.state == ThreadState::Lock,
+        row: Some(index),
+    };
+    let (live, exited): (Vec<_>, Vec<_>) = rows
         .iter()
-        .take(MAX_NODES)
         .enumerate()
-        .map(|(index, row)| Ball {
-            tid: row.tid,
-            label: row.label(),
-            doing: row.doing.clone(),
-            cpu_percent: row.cpu_percent,
-            color: state_color(row.state),
-            locked: row.state == ThreadState::Lock,
-            row: Some(index),
-        })
-        .collect();
+        .partition(|(_, row)| row.state != ThreadState::Exited);
+    let exited = exited.into_iter().map(ball).collect();
+    let mut balls: Vec<Ball> = live.into_iter().take(MAX_NODES).map(ball).collect();
     for link in links {
         if balls.len() >= MAX_NODES {
             break;
         }
-        if !balls.iter().any(|b| b.tid == link.from) {
+        let known =
+            balls.iter().any(|b| b.tid == link.from) || rows.iter().any(|r| r.tid == link.from);
+        if !known {
             balls.push(Ball {
                 tid: link.from,
                 label: format!("{} in {}", link.from, link.from_process),
@@ -430,7 +429,7 @@ fn balls(rows: &[ThreadRow], links: &[WakeLink]) -> Vec<Ball> {
             });
         }
     }
-    balls
+    (balls, exited)
 }
 
 /// The thread's name, and below it what it does, in its state's colour.
