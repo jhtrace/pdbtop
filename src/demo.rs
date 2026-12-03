@@ -30,6 +30,7 @@ const FUNCTIONS: &[(u64, &str, &str, u32)] = &[
     (0xD000, "WorkQueue::Pop", r"C:\src\demo\queue.cpp", 61),
     (0xE000, "WorkQueue::Push", r"C:\src\demo\queue.cpp", 35),
     (0xF000, "Logger::Flush", r"C:\src\demo\logger.cpp", 77),
+    (0x11000, "Image::Decode", r"C:\src\demo\image.cpp", 53),
 ];
 
 /// System functions the demo threads wait in, without source lines.
@@ -65,6 +66,8 @@ pub struct DemoSystem {
     next_address: u64,
     /// Blocks the parser still holds, oldest first.
     parser_blocks: std::collections::VecDeque<u64>,
+    /// The blocks of the current image, freed a few seconds later.
+    burst_blocks: Vec<u64>,
     waits: bool,
 }
 
@@ -82,16 +85,39 @@ impl DemoSystem {
             heap: heap.then(HeapLedger::default),
             next_address: 0x1_0000_0000,
             parser_blocks: Default::default(),
+            burst_blocks: Vec::new(),
             waits: false,
         }
     }
 
     /// The cache keeps everything (a slow leak); the parser holds on to at
-    /// most its last 400 blocks, so it stops growing.
+    /// most its last 400 blocks, so it stops growing. Every 30 seconds an
+    /// image is decoded: 12 MB for a few seconds, then freed (a spike).
     fn allocate(&mut self) {
         let Some(ledger) = &mut self.heap else {
             return;
         };
+        match self.second % 30 {
+            15..=17 => {
+                for _ in 0..4 {
+                    let address = self.next_address;
+                    self.next_address += 0x100_0000;
+                    let event = HeapEvent::Alloc {
+                        heap: 1,
+                        address,
+                        size: 1024 * 1024,
+                    };
+                    ledger.apply(DEMO_PID, event, vec![0x7000, 0x11004, 0x4001, 0x5000]);
+                    self.burst_blocks.push(address);
+                }
+            }
+            21 => {
+                for address in self.burst_blocks.drain(..) {
+                    ledger.apply(DEMO_PID, HeapEvent::Free { heap: 1, address }, Vec::new());
+                }
+            }
+            _ => {}
+        }
         for index in 0..40u64 {
             let address = self.next_address;
             self.next_address += 0x1000;

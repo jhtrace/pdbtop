@@ -124,10 +124,11 @@ fn error(id: Value, code: i64, message: &str) -> Value {
 
 const INSTRUCTIONS: &str = "pdbtop records a running program on this machine and reports the \
 functions that use the most CPU, hold the most memory and wait the longest, with source file \
-and line from the program's PDB files. Start with list_processes, then record. To find a \
-memory leak, record with heap on while the program does the work that leaks: what is still \
-held at the end of the recording, by call stack, is what was not freed. On Windows, recording \
-needs pdbtop to run as administrator.";
+and line from the program's PDB files. Start with list_processes, then record. To find \
+where memory jumps, record with heap on while the program does that work: the report shows \
+what is still held at the end by call stack, and the steepest rise during the recording with \
+the code that took the memory then, even if it was freed again. Save a recording of each \
+version to compare them. On Windows, recording needs pdbtop to run as administrator.";
 
 fn tools() -> Value {
     let folders = json!({
@@ -150,8 +151,8 @@ fn tools() -> Value {
             "name": "record",
             "description": "Records one process or program for some seconds and reports the \
     functions using the most CPU, with source lines. With heap: also the memory allocated during the \
-    recording and still held at its end, by function and call stack (heap and VirtualAlloc), which is \
-    where leaks show. With waits: where threads waited on locks, sleeps or I/O and which code woke \
+    recording and still held at its end, and the steepest rise during the recording with the code \
+    that took the memory then, by function and call stack (heap and VirtualAlloc). With waits: where threads waited on locks, sleeps or I/O and which code woke \
     them. With next_start: waits for the program to start and records it from its first moment, \
     which also gets heap recording on Windows 10 versions that cannot add it to a running program.",
             "inputSchema": {

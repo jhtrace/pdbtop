@@ -67,7 +67,15 @@ struct Second {
     memory: Option<(u32, u64, u64)>,
     /// (process, [(thread, name, start address)]) of the watched process.
     threads: Option<(u32, Vec<SavedThread>)>,
+    /// The heap stacks whose totals changed in this second, with their
+    /// new totals, so a spike can be picked in a saved recording too.
+    /// Files saved before this was added have none.
+    #[serde(default)]
+    heap: Option<Vec<HeapTotals>>,
 }
+
+/// (stack, live bytes, live blocks, allocations).
+type HeapTotals = (StackId, u64, u64, u64);
 
 #[derive(Serialize, Deserialize, Default)]
 struct Waits {
@@ -82,8 +90,7 @@ struct Waits {
 
 #[derive(Serialize, Deserialize, Default)]
 struct Heap {
-    /// (stack, live bytes, live blocks, allocations).
-    stacks: Vec<(StackId, u64, u64, u64)>,
+    stacks: Vec<HeapTotals>,
     dropped: u64,
     events: u64,
     stacks_matched: u64,
@@ -105,6 +112,8 @@ pub struct Taped {
     /// than once per second.
     waits: WaitTick,
     paused: bool,
+    /// The heap totals last kept, to keep only what changed.
+    heap: HashMap<StackId, (u64, u64, u64)>,
 }
 
 impl Taped {
@@ -116,6 +125,7 @@ impl Taped {
             watched,
             waits: WaitTick::default(),
             paused: false,
+            heap: HashMap::new(),
         }
     }
 
@@ -130,12 +140,10 @@ impl Taped {
     fn push_second(&mut self, tick: &Tick) {
         if self.recording.stacks.len() > MAX_STACKS {
             // Rare and only after a long run: start over rather than grow.
-            self.recording.seconds.clear();
-            self.recording.stacks.clear();
-            self.ids.clear();
+            self.restart_tape();
         }
         if self.recording.seconds.len() == HISTORY_SECONDS {
-            self.recording.seconds.pop_front();
+            self.drop_oldest_second();
         }
         let mut second = Second {
             samples: tick.samples,
@@ -160,7 +168,45 @@ impl Taped {
                 .collect();
             second.threads = Some((pid, threads));
         }
+        second.heap = self.heap_changes();
         self.recording.seconds.push_back(second);
+    }
+
+    /// The heap stacks whose totals changed since the last second.
+    fn heap_changes(&mut self) -> Option<Vec<HeapTotals>> {
+        let snapshot = self.inner.heap_snapshot()?;
+        let mut seen = HashMap::new();
+        let mut changes = Vec::new();
+        for stack in &snapshot.stacks {
+            let id = self.id((stack.pid, stack.frames.clone()));
+            let totals = (stack.live_bytes, stack.live_blocks, stack.allocations);
+            if self.heap.get(&id) != Some(&totals) {
+                changes.push((id, totals.0, totals.1, totals.2));
+            }
+            seen.insert(id, totals);
+        }
+        // Gone after the heap recording started over.
+        for id in self.heap.keys() {
+            if !seen.contains_key(id) {
+                changes.push((*id, 0, 0, 0));
+            }
+        }
+        self.heap = seen;
+        Some(changes)
+    }
+
+    /// Drops the oldest second; its heap totals move to the next one, as
+    /// later seconds only hold what changed.
+    fn drop_oldest_second(&mut self) {
+        let Some(oldest) = self.recording.seconds.pop_front() else {
+            return;
+        };
+        let (Some(old), Some(next)) = (oldest.heap, self.recording.seconds.front_mut()) else {
+            return;
+        };
+        let next = next.heap.get_or_insert_with(Vec::new);
+        let newer: std::collections::HashSet<StackId> = next.iter().map(|c| c.0).collect();
+        next.extend(old.into_iter().filter(|c| !newer.contains(&c.0)));
     }
 
     fn record_waits(&mut self, tick: &WaitTick) {
@@ -296,6 +342,7 @@ impl System for Taped {
         self.recording.stacks.clear();
         self.ids.clear();
         self.waits = WaitTick::default();
+        self.heap.clear();
     }
     fn memory(&mut self, pid: u32) -> Option<Memory> {
         self.inner.memory(pid)
@@ -358,6 +405,10 @@ pub struct Replay {
     /// Every second has been handed out.
     ended: bool,
     heap_on: bool,
+    /// The heap totals as of `heap_seconds` seconds played, for files
+    /// that keep the heap second by second.
+    heap: HashMap<StackId, (u64, u64, u64)>,
+    heap_seconds: usize,
 }
 
 impl Replay {
@@ -386,6 +437,8 @@ impl Replay {
             next: 0,
             ended: false,
             heap_on: false,
+            heap: HashMap::new(),
+            heap_seconds: 0,
         })
     }
 
@@ -504,13 +557,38 @@ impl System for Replay {
         })
     }
 
+    fn heap_over_time(&self) -> bool {
+        self.recording.seconds.iter().any(|s| s.heap.is_some())
+    }
+
     fn heap_snapshot(&mut self) -> Option<HeapSnapshot> {
         if !self.heap_on {
             return None;
         }
+        let by_second = self.heap_over_time();
+        let totals: Vec<HeapTotals> = if by_second {
+            // The heap as it was in the second just played.
+            let played = self.next.min(self.recording.seconds.len());
+            for second in self
+                .recording
+                .seconds
+                .range(self.heap_seconds.min(played)..played)
+            {
+                for (id, bytes, blocks, allocations) in second.heap.iter().flatten() {
+                    self.heap.insert(*id, (*bytes, *blocks, *allocations));
+                }
+            }
+            self.heap_seconds = played;
+            self.heap
+                .iter()
+                .filter(|(_, totals)| totals.2 > 0)
+                .map(|(id, (bytes, blocks, allocations))| (*id, *bytes, *blocks, *allocations))
+                .collect()
+        } else {
+            self.recording.heap.as_ref()?.stacks.clone()
+        };
         let heap = self.recording.heap.as_ref()?;
-        let stacks = heap
-            .stacks
+        let stacks = totals
             .iter()
             .filter_map(|(id, live_bytes, live_blocks, allocations)| {
                 let (pid, frames) = self.stack(*id)?;
@@ -630,6 +708,34 @@ mod tests {
             .unwrap();
         let mut demo = DemoSystem::new(false);
         assert_eq!(replay.locate(pid, address), demo.locate(pid, address));
+    }
+
+    /// The heap is kept second by second, so playing back to a second
+    /// gives what was held then, also after the oldest seconds dropped.
+    #[test]
+    fn the_heap_plays_back_second_by_second() {
+        let held =
+            |snapshot: HeapSnapshot| -> u64 { snapshot.stacks.iter().map(|s| s.live_bytes).sum() };
+        let mut demo = DemoSystem::new(true);
+        let mut taped = Taped::new(Box::new(DemoSystem::new(true)), Some(4242));
+        let mut live = Vec::new();
+        for _ in 0..HISTORY_SECONDS + 5 {
+            taped.take_tick();
+            demo.take_tick();
+            live.push(held(demo.heap_snapshot().unwrap()));
+        }
+        let path = std::env::temp_dir().join(format!("pdbtop-heap-{}.pdbtop", std::process::id()));
+        taped.save(&path).unwrap();
+        let mut replay = Replay::open(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert!(replay.heap_over_time());
+        replay.start_heap(&[]).unwrap();
+        let kept = &live[live.len() - HISTORY_SECONDS..];
+        for expected in kept {
+            replay.take_tick();
+            assert_eq!(held(replay.heap_snapshot().unwrap()), *expected);
+        }
+        assert_ne!(kept.first(), kept.last(), "the demo heap should change");
     }
 
     #[test]

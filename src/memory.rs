@@ -333,7 +333,7 @@ pub struct HeapRow {
     pub live_bytes: u64,
     pub live_blocks: u64,
     pub allocations: u64,
-    /// Bytes held now minus GROWTH_SECONDS ago (see `HeapTrend`).
+    /// How far the bytes held rose in the stretch looked at (see `HeapTrend`).
     pub growth: i64,
     /// Memory taken with VirtualAlloc, outside the heap.
     pub virtual_alloc: bool,
@@ -400,7 +400,9 @@ fn through_heap(stack: &StackTotals, resolver: &mut dyn Resolver) -> bool {
         })
 }
 
-pub fn build_heap_report(
+/// What each function holds, also the functions that freed all their
+/// memory again: those still matter for a spike that came and went.
+pub fn heap_rows_with_freed(
     snapshot: &HeapSnapshot,
     filter: &Filter,
     resolver: &mut dyn Resolver,
@@ -453,33 +455,75 @@ pub fn build_heap_report(
         }
     }
 
-    // Functions whose memory was all freed are not interesting here.
-    let mut rows: Vec<HeapRow> = rows
-        .into_values()
-        .filter(|row| row.live_blocks > 0)
-        .collect();
+    let mut rows: Vec<HeapRow> = rows.into_values().collect();
     rows.sort_by_key(|row| (Reverse(row.live_bytes), row.function.clone()));
     rows
 }
 
-/// The call stacks behind one memory row, largest first. Frames start at
-/// the blamed function; allocator frames above it are left out.
+/// The memory table: like `heap_rows_with_freed`, without the functions
+/// whose memory was all freed.
+pub fn build_heap_report(
+    snapshot: &HeapSnapshot,
+    filter: &Filter,
+    resolver: &mut dyn Resolver,
+) -> Vec<HeapRow> {
+    let mut rows = heap_rows_with_freed(snapshot, filter, resolver);
+    rows.retain(|row| row.live_blocks > 0);
+    rows
+}
+
+/// The call stacks behind one memory row, holding the most first. Frames
+/// start at the blamed function; allocator frames above it are left out.
 pub fn heap_call_paths(
     snapshot: &HeapSnapshot,
     row: &HeapRow,
     resolver: &mut dyn Resolver,
     limit: usize,
 ) -> Vec<CallPath> {
+    // For a function that freed everything again (a spike that went), its
+    // freed stacks are all there is to show.
+    let held = |stack: &StackTotals| {
+        (stack.live_blocks > 0 || row.live_blocks == 0).then_some(stack.live_bytes)
+    };
+    paths_by(snapshot, row, resolver, limit, held)
+}
+
+/// The call stacks behind one memory row that rose the most during
+/// `span`, freed again or not.
+pub fn heap_rise_paths(
+    snapshot: &HeapSnapshot,
+    row: &HeapRow,
+    trend: &HeapTrend,
+    span: (usize, usize),
+    resolver: &mut dyn Resolver,
+    limit: usize,
+) -> Vec<CallPath> {
+    let rose = |stack: &StackTotals| {
+        let rise = trend.stack_rise(stack, span);
+        (rise > 0).then_some(rise as u64)
+    };
+    paths_by(snapshot, row, resolver, limit, rose)
+}
+
+/// The row's call stacks, weighed by `amount`, largest first. Stacks it
+/// gives None are left out.
+fn paths_by(
+    snapshot: &HeapSnapshot,
+    row: &HeapRow,
+    resolver: &mut dyn Resolver,
+    limit: usize,
+    amount: impl Fn(&StackTotals) -> Option<u64>,
+) -> Vec<CallPath> {
     const MAX_FRAMES: usize = 40;
 
     let mut merged: HashMap<Vec<(String, String, u32)>, CallPath> = HashMap::new();
     for stack in &snapshot.stacks {
-        if stack.pid != row.pid
-            || stack.live_blocks == 0
-            || is_virtual_alloc(stack) != row.virtual_alloc
-        {
+        if stack.pid != row.pid || is_virtual_alloc(stack) != row.virtual_alloc {
             continue;
         }
+        let Some(amount) = amount(stack) else {
+            continue;
+        };
         let (start, location) = blame(stack.pid, &stack.frames, resolver);
         if location.module != row.module || location.function != row.function {
             continue;
@@ -507,7 +551,7 @@ pub fn heap_call_paths(
                 frames,
                 inside: Vec::new(),
             })
-            .samples += stack.live_bytes;
+            .samples += amount;
     }
 
     let mut paths: Vec<CallPath> = merged.into_values().collect();
@@ -538,6 +582,13 @@ fn row_id(row: &HeapRow) -> RowId {
     )
 }
 
+fn stack_id(stack: &StackTotals) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (stack.pid, &stack.frames).hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Bytes held at the given seconds, oldest first. Seconds can be
 /// missing, for example while the window only measured; a value holds
 /// until the next one.
@@ -556,6 +607,22 @@ impl History {
         self.0.push_back((second, bytes));
     }
 
+    /// Like `push`, but only when the value changed, for the many call
+    /// stacks that mostly stay the same. The last point from before
+    /// TREND_SECONDS stays as long as it still holds.
+    fn set(&mut self, second: usize, bytes: u64) {
+        while self
+            .0
+            .get(1)
+            .is_some_and(|(at, _)| at + TREND_SECONDS <= second)
+        {
+            self.0.pop_front();
+        }
+        if self.0.back().is_none_or(|(_, last)| *last != bytes) {
+            self.0.push_back((second, bytes));
+        }
+    }
+
     /// What was held at `second`; nothing before the first point.
     fn at(&self, second: usize) -> u64 {
         self.0
@@ -565,11 +632,20 @@ impl History {
             .map_or(0, |(_, bytes)| *bytes)
     }
 
-    fn growth(&self, now: usize) -> i64 {
-        let then = now
-            .checked_sub(GROWTH_SECONDS)
-            .map_or(0, |second| self.at(second));
-        self.at(now) as i64 - then as i64
+    /// How far it rose, at its highest during `span`, above what it held
+    /// just before. A spike that was freed again still shows.
+    fn rise(&self, (from, to): (usize, usize)) -> i64 {
+        let before = from.checked_sub(1).map_or(0, |second| self.at(second));
+        let peak = self
+            .0
+            .iter()
+            .filter(|(at, _)| *at > from && *at <= to)
+            .map(|(_, bytes)| *bytes)
+            .chain([self.at(from)])
+            .max()
+            .unwrap_or(0);
+        let signed = |bytes: u64| i64::try_from(bytes).unwrap_or(i64::MAX);
+        signed(peak).saturating_sub(signed(before))
     }
 }
 
@@ -578,15 +654,18 @@ impl History {
 #[derive(Default)]
 pub struct HeapTrend {
     rows: HashMap<RowId, History>,
+    /// The same for each call stack, by a hash of its process and frames,
+    /// to tell which caller took a spike.
+    stacks: HashMap<u64, History>,
     total: History,
     /// The last second recorded.
     now: Option<usize>,
 }
 
 impl HeapTrend {
-    /// Adds what each row holds at `second`. Asking again for the same
-    /// second does nothing.
-    pub fn record(&mut self, second: usize, rows: &[HeapRow]) {
+    /// Adds what each row and call stack holds at `second`. Asking again
+    /// for the same second does nothing.
+    pub fn record(&mut self, second: usize, rows: &[HeapRow], stacks: &[StackTotals]) {
         if self.now == Some(second) {
             return;
         }
@@ -602,24 +681,59 @@ impl HeapTrend {
             kept.insert(id, history);
         }
         self.rows = kept;
+        let mut kept = HashMap::new();
+        for stack in stacks {
+            let id = stack_id(stack);
+            let mut history = self.stacks.remove(&id).unwrap_or_default();
+            history.set(second, stack.live_bytes);
+            kept.insert(id, history);
+        }
+        self.stacks = kept;
         self.total
             .push(second, rows.iter().map(|row| row.live_bytes).sum());
     }
 
-    /// Fills in how much each row grew over the last GROWTH_SECONDS.
-    pub fn fill_growth(&self, rows: &mut [HeapRow]) {
+    /// The last `seconds` recorded, as a span for `fill_growth`.
+    pub fn last(&self, seconds: usize) -> (usize, usize) {
         let now = self.now.unwrap_or(0);
+        ((now + 1).saturating_sub(seconds), now)
+    }
+
+    /// Fills in how far each row rose during `span` (seconds as given to
+    /// `record`, both included).
+    pub fn fill_growth(&self, rows: &mut [HeapRow], span: (usize, usize)) {
         for row in rows {
             row.growth = self
                 .rows
                 .get(&row_id(row))
-                .map_or(0, |history| history.growth(now));
+                .map_or(0, |history| history.rise(span));
         }
     }
 
-    /// How much all rows together grew over the last GROWTH_SECONDS.
-    pub fn total_growth(&self) -> i64 {
-        self.total.growth(self.now.unwrap_or(0))
+    /// How far one call stack rose during `span`.
+    pub fn stack_rise(&self, stack: &StackTotals, span: (usize, usize)) -> i64 {
+        self.stacks
+            .get(&stack_id(stack))
+            .map_or(0, |history| history.rise(span))
+    }
+
+    /// How far all rows together rose during `span`.
+    pub fn total_growth(&self, span: (usize, usize)) -> i64 {
+        self.total.rise(span)
+    }
+
+    /// The `seconds` long stretch in which all rows together rose the
+    /// most, and by how much. None before anything rose.
+    pub fn steepest_rise(&self, seconds: usize) -> Option<((usize, usize), i64)> {
+        self.total
+            .0
+            .iter()
+            .map(|(to, _)| {
+                let span = ((to + 1).saturating_sub(seconds), *to);
+                (span, self.total.rise(span))
+            })
+            .filter(|(_, rise)| *rise > 0)
+            .max_by_key(|(_, rise)| *rise)
     }
 
     /// What the row held over the last TREND_SECONDS, oldest first, as
@@ -856,15 +970,15 @@ mod tests {
         let mut trend = HeapTrend::default();
         for second in 0..120 {
             let leak = 100 * (second as u64 + 1);
-            trend.record(second, &[held("Leak", leak), held("Cache", 5000)]);
+            trend.record(second, &[held("Leak", leak), held("Cache", 5000)], &[]);
         }
         let mut rows = [held("Leak", 12_000), held("Cache", 5000), held("New", 0)];
-        trend.fill_growth(&mut rows);
+        trend.fill_growth(&mut rows, trend.last(GROWTH_SECONDS));
         // 12 000 bytes now, 6000 a minute ago.
         assert_eq!(rows[0].growth, 6000);
         assert_eq!(rows[1].growth, 0);
         assert_eq!(rows[2].growth, 0);
-        assert_eq!(trend.total_growth(), 6000);
+        assert_eq!(trend.total_growth(trend.last(GROWTH_SECONDS)), 6000);
         let line = trend.trend(&rows[0], 3);
         assert_eq!(line.first(), Some(&100.0));
         assert_eq!(line.last(), Some(&12_000.0));
@@ -874,10 +988,10 @@ mod tests {
     fn memory_taken_after_recording_started_counts_as_growth() {
         let mut trend = HeapTrend::default();
         for second in 0..10 {
-            trend.record(second, &[held("Load", 800)]);
+            trend.record(second, &[held("Load", 800)], &[]);
         }
         let mut rows = [held("Load", 800)];
-        trend.fill_growth(&mut rows);
+        trend.fill_growth(&mut rows, trend.last(GROWTH_SECONDS));
         assert_eq!(rows[0].growth, 800);
     }
 
@@ -886,12 +1000,65 @@ mod tests {
     #[test]
     fn growth_spans_seconds_that_were_not_recorded() {
         let mut trend = HeapTrend::default();
-        trend.record(0, &[held("Leak", 1000)]);
-        trend.record(30, &[held("Leak", 2000)]);
-        trend.record(300, &[held("Leak", 9000)]);
+        trend.record(0, &[held("Leak", 1000)], &[]);
+        trend.record(30, &[held("Leak", 2000)], &[]);
+        trend.record(300, &[held("Leak", 9000)], &[]);
         let mut rows = [held("Leak", 9000)];
-        trend.fill_growth(&mut rows);
+        trend.fill_growth(&mut rows, trend.last(GROWTH_SECONDS));
         assert_eq!(rows[0].growth, 7000);
+    }
+
+    /// A burst that was freed again still shows in the stretch picked
+    /// around it, and is found as the steepest rise.
+    #[test]
+    fn a_spike_shows_in_its_stretch() {
+        let mut trend = HeapTrend::default();
+        for second in 0..30 {
+            let burst = if (10..13).contains(&second) {
+                50_000
+            } else {
+                0
+            };
+            trend.record(second, &[held("Burst", burst), held("Cache", 5000)], &[]);
+        }
+        let mut rows = [held("Burst", 0), held("Cache", 5000)];
+        trend.fill_growth(&mut rows, (8, 14));
+        assert_eq!(rows[0].growth, 50_000);
+        assert_eq!(rows[1].growth, 0);
+        trend.fill_growth(&mut rows, (20, 29));
+        assert_eq!(rows[0].growth, 0);
+        let (span, rise) = trend.steepest_rise(5).unwrap();
+        assert_eq!(rise, 50_000);
+        assert!(span.0 <= 10 && 10 <= span.1, "{span:?}");
+    }
+
+    #[test]
+    fn a_spike_is_traced_to_the_caller_that_took_it() {
+        let stack = |caller: u64, bytes: u64| StackTotals {
+            pid: 7,
+            frames: vec![0x1000, 0x2000, caller],
+            live_bytes: bytes,
+            live_blocks: u64::from(bytes > 0),
+            allocations: 1,
+        };
+        let mut trend = HeapTrend::default();
+        let mut snapshot = HeapSnapshot::default();
+        for second in 0..20 {
+            // Through main a little is kept; through Parser::Load a burst
+            // comes and goes.
+            let burst = if (5..8).contains(&second) { 50_000 } else { 0 };
+            snapshot.stacks = vec![stack(0x3000, 100), stack(0x4000, burst)];
+            let rows = heap_rows_with_freed(&snapshot, &Filter::default(), &mut FakeResolver);
+            trend.record(second, &rows, &snapshot.stacks);
+        }
+        let rows = build_heap_report(&snapshot, &Filter::default(), &mut FakeResolver);
+        let held = heap_call_paths(&snapshot, &rows[0], &mut FakeResolver, 5);
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].frames[1].function, "main");
+        let rose = heap_rise_paths(&snapshot, &rows[0], &trend, (3, 10), &mut FakeResolver, 5);
+        assert_eq!(rose.len(), 1);
+        assert_eq!(rose[0].samples, 50_000);
+        assert_eq!(rose[0].frames[1].function, "Parser::Load");
     }
 
     #[test]
@@ -900,12 +1067,12 @@ mod tests {
         let small: Vec<HeapRow> = (0..MAX_TREND_ROWS)
             .map(|index| held(&format!("Small{index}"), 10))
             .collect();
-        trend.record(0, &small);
+        trend.record(0, &small, &[]);
         let mut rows = small.clone();
         rows.push(held("Leak", 1_000_000));
-        trend.record(1, &rows);
+        trend.record(1, &rows, &[]);
         let mut leak = [held("Leak", 1_000_000)];
-        trend.fill_growth(&mut leak);
+        trend.fill_growth(&mut leak, trend.last(GROWTH_SECONDS));
         assert_eq!(leak[0].growth, 1_000_000);
     }
 
