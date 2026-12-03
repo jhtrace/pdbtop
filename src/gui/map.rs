@@ -48,6 +48,8 @@ const FRAME: u64 = 80;
 const MAX_NODES: usize = 300;
 /// Threads that get a label without hovering.
 const LABELLED: usize = 6;
+/// Exited threads shown in their corner; the rest are only counted.
+const MAX_EXITED: usize = 60;
 
 const RUNNING: Color32 = Color32::from_rgb(0x4e, 0xc9, 0xb0);
 const LOCKED: Color32 = Color32::from_rgb(0xf1, 0x4c, 0x4c);
@@ -117,7 +119,9 @@ impl ThreadMap {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 4.0, SIDE);
 
-        let balls = balls(rows, links);
+        // Exited threads leave the picture and wait in a corner, so the
+        // live ones are easy to see.
+        let (balls, exited) = balls(rows, links);
         let all_links = links;
         let links: Vec<&WakeLink> = links
             .iter()
@@ -164,8 +168,12 @@ impl ThreadMap {
             .fold(1.0, f32::max);
         // The picked thread's panel covers the right side; the picture
         // moves left to make room.
-        let picked =
-            selected.and_then(|tid| balls.iter().find(|b| b.tid == tid && b.row.is_some()));
+        let picked = selected.and_then(|tid| {
+            balls
+                .iter()
+                .chain(&exited)
+                .find(|b| b.tid == tid && b.row.is_some())
+        });
         let panel = match picked {
             Some(_) => details_area(rect),
             None => Rect::NOTHING,
@@ -275,6 +283,15 @@ impl ThreadMap {
             let hovering = hovered.is_some_and(|h| h.tid == ball.tid);
             label(&painter, at, size, ball, near, &mut taken, hovering);
         }
+        let right = if picked.is_some() {
+            panel.left() - 12.0
+        } else {
+            rect.right() - 12.0
+        };
+        let corner = Pos2::new(right, rect.bottom() - 12.0);
+        if let Some(ball) = exited_corner(&painter, corner, &exited, pointer, selected) {
+            hovered = Some(ball);
+        }
 
         let hint = if links.is_empty() {
             "Record running and waiting to see which thread wakes which."
@@ -376,32 +393,35 @@ impl Camera {
     }
 }
 
-/// The threads to draw: the process's own, then threads of other
-/// processes that woke them.
-fn balls(rows: &[ThreadRow], links: &[WakeLink]) -> Vec<Ball> {
-    let mut balls: Vec<Ball> = rows
+/// The threads to draw: the process's own live ones, then threads of
+/// other processes that woke them. Exited threads come back apart.
+fn balls(rows: &[ThreadRow], links: &[WakeLink]) -> (Vec<Ball>, Vec<Ball>) {
+    let ball = |(index, row): (usize, &ThreadRow)| Ball {
+        tid: row.tid,
+        label: row.label(),
+        doing: row.doing.clone(),
+        cpu_percent: row.cpu_percent,
+        color: state_color(row.state),
+        locked: row.state == ThreadState::Lock,
+        row: Some(index),
+    };
+    let (live, exited): (Vec<_>, Vec<_>) = rows
         .iter()
-        .take(MAX_NODES)
         .enumerate()
-        .map(|(index, row)| Ball {
-            tid: row.tid,
-            label: row.label(),
-            doing: row.doing.clone(),
-            cpu_percent: row.cpu_percent,
-            color: state_color(row.state),
-            locked: row.state == ThreadState::Lock,
-            row: Some(index),
-        })
-        .collect();
+        .partition(|(_, row)| row.state != ThreadState::Exited);
+    let exited = exited.into_iter().map(ball).collect();
+    let mut balls: Vec<Ball> = live.into_iter().take(MAX_NODES).map(ball).collect();
     for link in links {
         if balls.len() >= MAX_NODES {
             break;
         }
-        if !balls.iter().any(|b| b.tid == link.from) {
+        let known =
+            balls.iter().any(|b| b.tid == link.from) || rows.iter().any(|r| r.tid == link.from);
+        if !known {
             balls.push(Ball {
                 tid: link.from,
-                label: format!("{} (process {})", link.from, link.from_pid),
-                doing: "another process".to_string(),
+                label: format!("{} in {}", link.from, link.from_process),
+                doing: "thread of another process".to_string(),
                 cpu_percent: 0.0,
                 color: OTHER_PROCESS,
                 locked: false,
@@ -409,7 +429,7 @@ fn balls(rows: &[ThreadRow], links: &[WakeLink]) -> Vec<Ball> {
             });
         }
     }
-    balls
+    (balls, exited)
 }
 
 /// The thread's name, and below it what it does, in its state's colour.
@@ -461,6 +481,66 @@ fn label(
     let line = name.size().y;
     painter.galley(top, name, TEXT);
     painter.galley(top + vec2(0.0, line), doing, TEXT);
+}
+
+/// Exited threads as small dots in a box whose bottom right corner is
+/// `corner`. Returns the one under the pointer.
+fn exited_corner<'a>(
+    painter: &Painter,
+    corner: Pos2,
+    exited: &'a [Ball],
+    pointer: Option<Pos2>,
+    selected: Option<u32>,
+) -> Option<&'a Ball> {
+    if exited.is_empty() {
+        return None;
+    }
+    const STEP: f32 = 14.0;
+    let shown = &exited[..exited.len().min(MAX_EXITED)];
+    let columns = shown.len().min(12);
+    let rows = shown.len().div_ceil(columns);
+    let size = vec2(
+        (columns as f32 * STEP + 16.0).max(90.0),
+        rows as f32 * STEP + 30.0,
+    );
+    let area = Rect::from_min_max(corner - size, corner);
+    painter.rect_filled(area, 4.0, SIDE.gamma_multiply(0.9));
+    let title = if exited.len() > shown.len() {
+        format!("{} exited (showing {})", exited.len(), shown.len())
+    } else {
+        format!("{} exited", exited.len())
+    };
+    painter.text(
+        area.left_top() + vec2(8.0, 8.0),
+        Align2::LEFT_TOP,
+        title,
+        FontId::proportional(11.0),
+        TEXT_DIM,
+    );
+    let mut hovered = None;
+    for (index, ball) in shown.iter().enumerate() {
+        let (row, column) = (index / columns, index % columns);
+        let at = area.left_top()
+            + vec2(
+                8.0 + STEP / 2.0 + column as f32 * STEP,
+                26.0 + STEP / 2.0 + row as f32 * STEP,
+            );
+        painter.circle_filled(at, 4.0, ball.color);
+        if selected == Some(ball.tid) {
+            painter.circle_stroke(at, 7.0, Stroke::new(1.5, ACCENT));
+        }
+        if pointer.is_some_and(|p| p.distance(at) < 7.0) {
+            hovered = Some((at, ball));
+        }
+    }
+    let (at, ball) = hovered?;
+    // The label goes left of the dot, away from the window's edge.
+    let mut taken = vec![Rect::from_min_max(
+        at,
+        Pos2::new(corner.x + 400.0, at.y + 1.0),
+    )];
+    label(painter, at, 4.0, ball, 1.0, &mut taken, true);
+    Some(ball)
 }
 
 /// What the size, the colours and the moving dots mean. Returns the
@@ -522,9 +602,13 @@ fn details(
     rows: &[ThreadRow],
 ) {
     let name = |tid: u32| {
-        rows.iter()
-            .find(|r| r.tid == tid)
-            .map_or(tid.to_string(), ThreadRow::label)
+        if let Some(row) = rows.iter().find(|r| r.tid == tid) {
+            return row.label();
+        }
+        match links.iter().find(|l| l.from == tid) {
+            Some(link) => format!("{tid} in {}", link.from_process),
+            None => tid.to_string(),
+        }
     };
     let mut woken_by: Vec<&WakeLink> = links.iter().filter(|l| l.to == row.tid).collect();
     woken_by.sort_by_key(|l| std::cmp::Reverse(l.stats.count));
