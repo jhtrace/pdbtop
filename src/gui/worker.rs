@@ -649,9 +649,12 @@ impl Worker {
             Command::WaitForStart(None) => {
                 state.waiting_for = None;
                 self.waiting = None;
-                // The recording of every marked program, not of one process.
+                // The recordings for the program, not for one process.
                 if state.heap_pid.is_none() {
                     system.stop_heap();
+                }
+                if state.wait_pid.is_none() {
+                    system.stop_waits();
                 }
             }
             Command::WaitForStart(Some(name)) => {
@@ -677,6 +680,13 @@ impl Worker {
                 match heap {
                     Ok(()) => self.heap_started = Instant::now(),
                     Err(error) => state.heap_error = Some(error),
+                }
+                // Waits too are recorded from the program's first one.
+                state.wait_error = None;
+                state.wait_pid = None;
+                self.wait_window.clear();
+                if let Err(error) = system.start_waits_for(&program) {
+                    state.wait_error = Some(error);
                 }
                 state.waiting_for = Some(program.clone());
                 self.waiting = Some((program, running));
@@ -1094,8 +1104,9 @@ impl Worker {
             self.state.heap_pid = Some(pid);
             self.heap_protected = system.is_protected(pid);
         }
-        if self.state.wait_pid.is_none() {
-            self.apply(Command::TrackWaits(true), system);
+        // Already recording its waits since it started.
+        if self.state.wait_error.is_none() {
+            self.state.wait_pid = Some(pid);
         }
     }
 

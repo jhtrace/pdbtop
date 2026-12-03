@@ -202,6 +202,11 @@ impl WaitTracker {
         }
     }
 
+    /// Also records the threads of `pid` from now on.
+    pub fn watch(&mut self, pid: u32) {
+        self.watched.insert(pid);
+    }
+
     /// A CPU switched from thread `old` to thread `new`. `old_waits` says
     /// whether `old` stopped to wait, rather than being preempted.
     pub fn switched(&mut self, time: u64, old: u32, new: u32, old_waits: bool) {

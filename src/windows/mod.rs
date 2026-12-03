@@ -156,7 +156,13 @@ impl System for WindowsSystem {
 
     fn start_waits(&mut self, pids: &[u32]) -> Result<(), String> {
         self.waits = None;
-        self.waits = Some(waits::WaitSession::start(pids)?);
+        self.waits = Some(waits::WaitSession::start(pids, None)?);
+        Ok(())
+    }
+
+    fn start_waits_for(&mut self, program: &str) -> Result<(), String> {
+        self.waits = None;
+        self.waits = Some(waits::WaitSession::start(&[], Some(program))?);
         Ok(())
     }
 

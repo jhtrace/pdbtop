@@ -62,6 +62,11 @@ pub trait System: Resolver {
     fn start_waits(&mut self, _pids: &[u32]) -> Result<(), String> {
         Err("Recording waits is not available on this system yet.".to_string())
     }
+    /// Starts recording waits of every process of `program` (like
+    /// `app.exe`) that starts from now on, from its first wait.
+    fn start_waits_for(&mut self, _program: &str) -> Result<(), String> {
+        Err("Recording waits is not available on this system yet.".to_string())
+    }
     fn stop_waits(&mut self) {}
     /// The threads the process has now.
     fn threads(&mut self, _pid: u32) -> Vec<ThreadInfo> {

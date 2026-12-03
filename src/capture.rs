@@ -324,6 +324,9 @@ impl System for Taped {
     fn set_symbol_folders(&mut self, folders: &[String]) {
         self.inner.set_symbol_folders(folders);
     }
+    fn start_waits_for(&mut self, program: &str) -> Result<(), String> {
+        self.inner.start_waits_for(program)
+    }
     fn start_waits(&mut self, pids: &[u32]) -> Result<(), String> {
         self.inner.start_waits(pids)
     }
