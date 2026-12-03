@@ -10,7 +10,11 @@ permissions:
 
 jobs:
   windows:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -138,11 +142,48 @@ jobs:
           Stop-Process -Id $window.Id
           Stop-Process -Id $busy.Id -ErrorAction SilentlyContinue
 
+      - name: Heap memory in the window
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          function Save-Screen($path) {
+            $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $image = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+            $graphics = [System.Drawing.Graphics]::FromImage($image)
+            $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+            $image.Save($path)
+          }
+          New-Item -ItemType Directory -Force screenshots | Out-Null
+
+          $busy = Start-Process -FilePath tests\busy\busy.exe -ArgumentList 60, memory -PassThru
+          Start-Sleep -Seconds 2
+          $window = Start-Process -FilePath .\target\release\pdbtop.exe -ArgumentList "--name", "busy", "--heap", "--source", "tests\busy" -PassThru
+          Start-Sleep -Seconds 15
+          Save-Screen screenshots\heap-busy.png
+          Stop-Process -Id $window.Id
+          Stop-Process -Id $busy.Id -ErrorAction SilentlyContinue
+
+          $notepad = Start-Process -FilePath notepad.exe -PassThru
+          Start-Sleep -Seconds 3
+          $window = Start-Process -FilePath .\target\release\pdbtop.exe -ArgumentList "--pid", "$($notepad.Id)", "--heap" -PassThru
+          Start-Sleep -Seconds 6
+          $shell = New-Object -ComObject WScript.Shell
+          for ($i = 0; $i -lt 10; $i++) {
+            $null = $shell.AppActivate($notepad.Id)
+            $shell.SendKeys("hello pdbtop {ENTER}")
+            Start-Sleep -Milliseconds 500
+          }
+          Start-Sleep -Seconds 4
+          Save-Screen screenshots\heap-notepad.png
+          .\target\release\pdbtop.exe --pid $notepad.Id --heap --seconds 6 --top 5 | Tee-Object -FilePath heap-notepad.txt
+          Stop-Process -Id $window.Id -ErrorAction SilentlyContinue
+          Stop-Process -Id $notepad.Id -ErrorAction SilentlyContinue
+
       - name: Keep the screenshots
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: screenshots
+          name: screenshots-${{ matrix.os }}
           path: screenshots
           if-no-files-found: ignore
 
