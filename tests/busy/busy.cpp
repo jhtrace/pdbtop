@@ -2,7 +2,8 @@
 // finds them and points at the right file.
 //
 //   busy.exe 30          keeps one CPU busy in burn_cpu for 30 seconds
-//   busy.exe 30 memory   also keeps allocating in keep_buffers
+//   busy.exe 30 memory   keeps allocating in keep_buffers, and on Windows
+//                        takes pages with VirtualAlloc in keep_pages
 //   busy.exe 30 lock     two threads fight over one lock: wait_for_lock
 //                        waits while hold_lock has it
 //
@@ -17,6 +18,10 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #ifdef _MSC_VER
 #define NOINLINE __declspec(noinline)
@@ -48,6 +53,17 @@ NOINLINE void keep_buffers()
     std::memset(buffer, 1, 64 * 1024);
     g_kept.push_back(buffer);
 }
+
+#ifdef _WIN32
+// Takes memory straight from Windows, outside the heap, and keeps it.
+NOINLINE void keep_pages()
+{
+    void* pages = VirtualAlloc(nullptr, 64 * 1024, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (pages) {
+        static_cast<char*>(pages)[0] = 1;
+    }
+}
+#endif
 
 // Allocates and frees right away. Should not show up as held memory.
 NOINLINE void churn()
@@ -111,6 +127,12 @@ int main(int argc, char** argv)
     while (std::chrono::steady_clock::now() < end) {
         if (memory) {
             keep_buffers();
+#ifdef _WIN32
+            static int round = 0;
+            if (++round % 10 == 0) {
+                keep_pages();
+            }
+#endif
             for (int i = 0; i < 20; ++i) {
                 churn();
             }

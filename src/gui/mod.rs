@@ -15,7 +15,7 @@ use eframe::egui::{
 };
 
 use crate::profile::{HISTORY_SECONDS, Location, Period};
-use crate::ui::byte_size;
+use crate::ui::{byte_change, byte_size};
 use crate::waits::duration_text;
 use theme::*;
 use worker::{Command, Model, PathView, RowKey, View};
@@ -653,8 +653,10 @@ impl App {
                     pid: row.pid,
                     function: row.function.clone(),
                     module: row.module.clone(),
+                    virtual_alloc: false,
                 },
                 bar: Some((row.total_percent / max, CPU)),
+                trend: Vec::new(),
                 cells: vec![
                     format!("{:.2}", row.total_percent),
                     format!("{:.1}", row.process_percent),
@@ -698,10 +700,41 @@ impl App {
                 ))
                 .color(TEXT_DIM),
             );
+            ui.label(
+                RichText::new(format!(
+                    "{} in the last minute",
+                    byte_change(model.heap_growth)
+                ))
+                .color(if model.heap_growth > 0 {
+                    WARNING
+                } else {
+                    TEXT_DIM
+                }),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if model.opened.is_none() && ui.button("Stop recording").clicked() {
                     self.send(Command::TrackHeap(false));
                 }
+                ui.add_space(12.0);
+                // Right to left: the last one added is shown first.
+                if ui
+                    .selectable_label(model.heap_by_growth, "Growing")
+                    .on_hover_text(
+                        "Functions that took the most memory in the last minute and did \
+                         not give it back. Memory that keeps growing minute after minute \
+                         is likely a leak.",
+                    )
+                    .clicked()
+                {
+                    self.send(Command::HeapByGrowth(true));
+                }
+                if ui
+                    .selectable_label(!model.heap_by_growth, "Most held")
+                    .clicked()
+                {
+                    self.send(Command::HeapByGrowth(false));
+                }
+                ui.label(RichText::new("Sort:").color(TEXT_DIM));
             });
         });
         if model.heap_dropped > 0 {
@@ -717,33 +750,47 @@ impl App {
         ui.add_space(6.0);
 
         let columns = [
-            Column::new("HELD", 130.0, true),
+            Column::new("HELD", 120.0, true),
+            Column::new("LAST MIN", 100.0, true),
+            Column::new(TREND, 110.0, false),
             Column::new("BLOCKS", 80.0, true),
-            Column::new("ALLOCS", 80.0, true),
             Column::new("AVG SIZE", 90.0, true),
+            Column::new("FROM", 100.0, false),
             Column::new("FUNCTION", 0.0, false),
             Column::new("SOURCE", 230.0, false),
             Column::new("MODULE", 150.0, false),
         ];
         let max = model
             .heap_rows
-            .first()
-            .map_or(1.0, |row| row.live_bytes.max(1) as f64);
+            .iter()
+            .map(|row| row.live_bytes)
+            .max()
+            .map_or(1.0, |bytes| bytes.max(1) as f64);
         let rows: Vec<TableRow> = model
             .heap_rows
             .iter()
-            .map(|row| TableRow {
+            .enumerate()
+            .map(|(index, row)| TableRow {
                 key: RowKey {
                     pid: row.pid,
                     function: row.function.clone(),
                     module: row.module.clone(),
+                    virtual_alloc: row.virtual_alloc,
                 },
                 bar: Some((row.live_bytes as f64 / max, HEAP)),
+                trend: model.heap_trends.get(index).cloned().unwrap_or_default(),
                 cells: vec![
                     byte_size(row.live_bytes),
+                    byte_change(row.growth),
+                    String::new(),
                     row.live_blocks.to_string(),
-                    row.allocations.to_string(),
                     byte_size(row.live_bytes / row.live_blocks.max(1)),
+                    if row.virtual_alloc {
+                        "VirtualAlloc"
+                    } else {
+                        "heap"
+                    }
+                    .to_string(),
                     row.function.clone(),
                     source_text(&row.file, row.line),
                     row.module.clone(),
@@ -873,8 +920,10 @@ impl App {
                     pid: row.pid,
                     function: row.function.clone(),
                     module: row.module.clone(),
+                    virtual_alloc: false,
                 },
                 bar: Some((row.stats.total as f64 / max, WAIT)),
+                trend: Vec::new(),
                 cells: vec![
                     duration_text(row.stats.total),
                     row.stats.count.to_string(),
@@ -973,6 +1022,7 @@ impl App {
                     pid,
                     function: tid.to_string(),
                     module: "thread".to_string(),
+                    virtual_alloc: false,
                 })));
             }
             return;
@@ -1007,8 +1057,10 @@ impl App {
                     pid: model.selected.unwrap_or(0),
                     function: row.tid.to_string(),
                     module: "thread".to_string(),
+                    virtual_alloc: false,
                 },
                 bar: Some((row.cpu_percent / max, THREAD)),
+                trend: Vec::new(),
                 cells: vec![
                     dash(row.stats.running, format!("{:.1}", row.cpu_percent)),
                     dash(row.stats.running, duration_text(row.stats.running)),
@@ -1134,6 +1186,8 @@ struct TableRow {
     key: RowKey,
     /// A bar behind the first cell: (fraction of the largest, color).
     bar: Option<(f64, Color32)>,
+    /// Points for the line drawn in the TREND column, oldest first.
+    trend: Vec<f32>,
     cells: Vec<String>,
 }
 
@@ -1205,12 +1259,43 @@ fn table(
                     };
                     (row.cells[index].clone(), color, FontId::monospace(12.5))
                 });
+                if let Some(index) = columns.iter().position(|c| c.title == TREND) {
+                    let left: f32 = widths[..index].iter().sum();
+                    let cell = Rect::from_min_size(
+                        Pos2::new(rect.left() + left + 8.0, rect.top() + 4.0),
+                        vec2(widths[index] - 16.0, rect.height() - 8.0),
+                    );
+                    trend_line(ui.painter(), cell, &row.trend);
+                }
                 if response.clicked() {
                     clicked = Some(row.key.clone());
                 }
             }
         });
     clicked
+}
+
+/// Title of the column that shows a line instead of text.
+const TREND: &str = "LAST 10 MIN";
+
+/// A small line of the points, scaled to the largest, in `cell`.
+fn trend_line(painter: &egui::Painter, cell: Rect, points: &[f32]) {
+    let top = points.iter().copied().fold(0.0, f32::max);
+    if points.len() < 2 || top <= 0.0 {
+        return;
+    }
+    let step = cell.width() / (points.len() - 1) as f32;
+    let line: Vec<Pos2> = points
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            Pos2::new(
+                cell.left() + step * index as f32,
+                cell.bottom() - cell.height() * value / top,
+            )
+        })
+        .collect();
+    painter.add(egui::Shape::line(line, Stroke::new(1.2, HEAP)));
 }
 
 fn paint_cells(

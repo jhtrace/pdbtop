@@ -6,11 +6,16 @@
 //! pdbtop started are not known and their frees are ignored.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use crate::events::{HeapEvent, StackWalk};
 use crate::own::{is_system_module, is_user_code};
 use crate::profile::{CallPath, Filter, Location, Resolver, is_kernel};
+
+/// First frame of a call stack of VirtualAlloc memory, to keep it apart
+/// from heap memory in the same snapshot. It is a kernel address, so the
+/// code that reads frames skips it like the other kernel frames.
+pub const VIRTUAL_ALLOC_MARK: u64 = u64::MAX;
 
 /// Allocations waiting for their stack event. Stacks normally follow
 /// right away, so this only guards against stacks that never come.
@@ -124,6 +129,7 @@ impl HeapLedger {
                 self.add(pid, heap, new_address, new_size, frames);
             }
             HeapEvent::Free { address, .. } => self.remove(pid, address),
+            HeapEvent::Decommit { address, size } => self.decommit(pid, address, size),
             HeapEvent::Destroy { heap } => {
                 let gone: Vec<u64> = self
                     .live
@@ -194,6 +200,27 @@ impl HeapLedger {
         if let Some(block) = self.live.get_mut(&(pid, address)) {
             block.stack = new;
         }
+    }
+
+    /// Gives back the start of a block; the rest stays held by the same
+    /// call stack. A decommit that does not start at a block is not seen.
+    fn decommit(&mut self, pid: u32, address: u64, size: u64) {
+        let Some(block) = self.live.get(&(pid, address)) else {
+            return;
+        };
+        if size == 0 || size >= block.size {
+            self.remove(pid, address);
+            return;
+        }
+        let Some(block) = self.live.remove(&(pid, address)) else {
+            return;
+        };
+        self.stacks[block.stack].live_bytes -= size;
+        let rest = Block {
+            size: block.size - size,
+            ..block
+        };
+        self.live.insert((pid, address + size), rest);
     }
 
     fn remove(&mut self, pid: u32, address: u64) {
@@ -306,6 +333,10 @@ pub struct HeapRow {
     pub live_bytes: u64,
     pub live_blocks: u64,
     pub allocations: u64,
+    /// Bytes held now minus GROWTH_SECONDS ago (see `HeapTrend`).
+    pub growth: i64,
+    /// Memory taken with VirtualAlloc, outside the heap.
+    pub virtual_alloc: bool,
 }
 
 /// The code that asked for the memory: the first frame of the program's
@@ -349,17 +380,43 @@ fn blame(pid: u32, frames: &[u64], resolver: &mut dyn Resolver) -> (usize, Locat
         })
 }
 
+fn is_virtual_alloc(stack: &StackTotals) -> bool {
+    stack.frames.first() == Some(&VIRTUAL_ALLOC_MARK)
+}
+
+/// Whether a VirtualAlloc was made by the heap (or malloc, new) for its
+/// own use rather than directly by the program.
+fn through_heap(stack: &StackTotals, resolver: &mut dyn Resolver) -> bool {
+    stack
+        .frames
+        .iter()
+        .filter(|address| !is_kernel(**address))
+        .any(|address| {
+            let location = resolver.locate(stack.pid, *address);
+            let module = location.module.to_ascii_lowercase();
+            (ALLOCATOR_MODULES.contains(&module.as_str()) && location.function.contains("Heap"))
+                || ALLOCATOR_FUNCTIONS.contains(&location.function.as_str())
+                || location.function.starts_with("operator new")
+        })
+}
+
 pub fn build_heap_report(
     snapshot: &HeapSnapshot,
     filter: &Filter,
     resolver: &mut dyn Resolver,
 ) -> Vec<HeapRow> {
-    let mut rows: HashMap<(u32, String, String), HeapRow> = HashMap::new();
+    let mut rows: HashMap<(u32, String, String, bool), HeapRow> = HashMap::new();
     // The line shown for a function is the one whose stack holds the most.
-    let mut best_line: HashMap<(u32, String, String), u64> = HashMap::new();
+    let mut best_line: HashMap<(u32, String, String, bool), u64> = HashMap::new();
 
     for stack in &snapshot.stacks {
         if !filter.matches(stack.pid, resolver) {
+            continue;
+        }
+        let virtual_alloc = is_virtual_alloc(stack);
+        // The heap gets its own memory with VirtualAlloc too; that memory
+        // already shows as the heap blocks in it.
+        if virtual_alloc && through_heap(stack, resolver) {
             continue;
         }
         let (index, location) = blame(stack.pid, &stack.frames, resolver);
@@ -368,6 +425,7 @@ pub fn build_heap_report(
             stack.pid,
             location.module.clone(),
             location.function.clone(),
+            virtual_alloc,
         );
         let row = rows.entry(key.clone()).or_insert_with(|| HeapRow {
             pid: stack.pid,
@@ -380,6 +438,8 @@ pub fn build_heap_report(
             live_bytes: 0,
             live_blocks: 0,
             allocations: 0,
+            growth: 0,
+            virtual_alloc,
         });
         row.live_bytes += stack.live_bytes;
         row.live_blocks += stack.live_blocks;
@@ -414,7 +474,10 @@ pub fn heap_call_paths(
 
     let mut merged: HashMap<Vec<(String, String, u32)>, CallPath> = HashMap::new();
     for stack in &snapshot.stacks {
-        if stack.pid != row.pid || stack.live_blocks == 0 {
+        if stack.pid != row.pid
+            || stack.live_blocks == 0
+            || is_virtual_alloc(stack) != row.virtual_alloc
+        {
             continue;
         }
         let (start, location) = blame(stack.pid, &stack.frames, resolver);
@@ -451,6 +514,132 @@ pub fn heap_call_paths(
     paths.sort_by_key(|path| Reverse(path.samples));
     paths.truncate(limit);
     paths
+}
+
+/// Growth is measured over this many seconds: memory a function keeps
+/// taking without giving it back (a leak) grows minute after minute,
+/// memory taken once does not.
+pub const GROWTH_SECONDS: usize = 60;
+/// How far back the trend of each row goes.
+pub const TREND_SECONDS: usize = 600;
+/// Rows followed over time: the ones holding the most right now, so that
+/// a program with countless small call sites cannot make this grow
+/// forever, and a leak that comes to hold a lot always gets in.
+const MAX_TREND_ROWS: usize = 2000;
+
+type RowId = (u32, String, String, bool);
+
+fn row_id(row: &HeapRow) -> RowId {
+    (
+        row.pid,
+        row.module.clone(),
+        row.function.clone(),
+        row.virtual_alloc,
+    )
+}
+
+/// Bytes held at the given seconds, oldest first. Seconds can be
+/// missing, for example while the window only measured; a value holds
+/// until the next one.
+#[derive(Default)]
+struct History(VecDeque<(usize, u64)>);
+
+impl History {
+    fn push(&mut self, second: usize, bytes: u64) {
+        while self
+            .0
+            .front()
+            .is_some_and(|(at, _)| at + TREND_SECONDS <= second)
+        {
+            self.0.pop_front();
+        }
+        self.0.push_back((second, bytes));
+    }
+
+    /// What was held at `second`; nothing before the first point.
+    fn at(&self, second: usize) -> u64 {
+        self.0
+            .iter()
+            .rev()
+            .find(|(at, _)| *at <= second)
+            .map_or(0, |(_, bytes)| *bytes)
+    }
+
+    fn growth(&self, now: usize) -> i64 {
+        let then = now
+            .checked_sub(GROWTH_SECONDS)
+            .map_or(0, |second| self.at(second));
+        self.at(now) as i64 - then as i64
+    }
+}
+
+/// What each memory row held, one point a second, to tell memory that
+/// keeps growing from memory that was taken once.
+#[derive(Default)]
+pub struct HeapTrend {
+    rows: HashMap<RowId, History>,
+    total: History,
+    /// The last second recorded.
+    now: Option<usize>,
+}
+
+impl HeapTrend {
+    /// Adds what each row holds at `second`. Asking again for the same
+    /// second does nothing.
+    pub fn record(&mut self, second: usize, rows: &[HeapRow]) {
+        if self.now == Some(second) {
+            return;
+        }
+        self.now = Some(second);
+        let mut largest: Vec<&HeapRow> = rows.iter().collect();
+        largest.sort_by_key(|row| Reverse(row.live_bytes));
+        largest.truncate(MAX_TREND_ROWS);
+        let mut kept = HashMap::new();
+        for row in largest {
+            let id = row_id(row);
+            let mut history = self.rows.remove(&id).unwrap_or_default();
+            history.push(second, row.live_bytes);
+            kept.insert(id, history);
+        }
+        self.rows = kept;
+        self.total
+            .push(second, rows.iter().map(|row| row.live_bytes).sum());
+    }
+
+    /// Fills in how much each row grew over the last GROWTH_SECONDS.
+    pub fn fill_growth(&self, rows: &mut [HeapRow]) {
+        let now = self.now.unwrap_or(0);
+        for row in rows {
+            row.growth = self
+                .rows
+                .get(&row_id(row))
+                .map_or(0, |history| history.growth(now));
+        }
+    }
+
+    /// How much all rows together grew over the last GROWTH_SECONDS.
+    pub fn total_growth(&self) -> i64 {
+        self.total.growth(self.now.unwrap_or(0))
+    }
+
+    /// What the row held over the last TREND_SECONDS, oldest first, as
+    /// `points` evenly spaced values. Empty before there is a history.
+    pub fn trend(&self, row: &HeapRow, points: usize) -> Vec<f32> {
+        let (Some(history), Some(now)) = (self.rows.get(&row_id(row)), self.now) else {
+            return Vec::new();
+        };
+        let Some(&(first, _)) = history.0.front() else {
+            return Vec::new();
+        };
+        let span = (now - first).max(1);
+        let points = points.max(2);
+        (0..points)
+            .map(|index| {
+                let second = first + span * index / (points - 1);
+                history.at(second) as f32
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -643,5 +832,103 @@ mod tests {
         assert!(is_allocator(&location("_malloc_base")));
         assert!(!is_allocator(&location("Cache::Add")));
         assert!(!is_allocator(&location("freelist_push")));
+    }
+
+    fn held(function: &str, bytes: u64) -> HeapRow {
+        HeapRow {
+            pid: 1,
+            process: "app.exe".to_string(),
+            function: function.to_string(),
+            module: "app.exe".to_string(),
+            address: 0,
+            file: None,
+            line: 0,
+            live_bytes: bytes,
+            live_blocks: 1,
+            allocations: 1,
+            growth: 0,
+            virtual_alloc: false,
+        }
+    }
+
+    #[test]
+    fn a_leak_keeps_growing_and_a_cache_filled_once_does_not() {
+        let mut trend = HeapTrend::default();
+        for second in 0..120 {
+            let leak = 100 * (second as u64 + 1);
+            trend.record(second, &[held("Leak", leak), held("Cache", 5000)]);
+        }
+        let mut rows = [held("Leak", 12_000), held("Cache", 5000), held("New", 0)];
+        trend.fill_growth(&mut rows);
+        // 12 000 bytes now, 6000 a minute ago.
+        assert_eq!(rows[0].growth, 6000);
+        assert_eq!(rows[1].growth, 0);
+        assert_eq!(rows[2].growth, 0);
+        assert_eq!(trend.total_growth(), 6000);
+        let line = trend.trend(&rows[0], 3);
+        assert_eq!(line.first(), Some(&100.0));
+        assert_eq!(line.last(), Some(&12_000.0));
+    }
+
+    #[test]
+    fn memory_taken_after_recording_started_counts_as_growth() {
+        let mut trend = HeapTrend::default();
+        for second in 0..10 {
+            trend.record(second, &[held("Load", 800)]);
+        }
+        let mut rows = [held("Load", 800)];
+        trend.fill_growth(&mut rows);
+        assert_eq!(rows[0].growth, 800);
+    }
+
+    /// While the window only measures, seconds are skipped; growth still
+    /// compares with a minute before.
+    #[test]
+    fn growth_spans_seconds_that_were_not_recorded() {
+        let mut trend = HeapTrend::default();
+        trend.record(0, &[held("Leak", 1000)]);
+        trend.record(30, &[held("Leak", 2000)]);
+        trend.record(300, &[held("Leak", 9000)]);
+        let mut rows = [held("Leak", 9000)];
+        trend.fill_growth(&mut rows);
+        assert_eq!(rows[0].growth, 7000);
+    }
+
+    #[test]
+    fn a_new_large_row_gets_a_trend_even_when_many_rows_are_followed() {
+        let mut trend = HeapTrend::default();
+        let small: Vec<HeapRow> = (0..MAX_TREND_ROWS)
+            .map(|index| held(&format!("Small{index}"), 10))
+            .collect();
+        trend.record(0, &small);
+        let mut rows = small.clone();
+        rows.push(held("Leak", 1_000_000));
+        trend.record(1, &rows);
+        let mut leak = [held("Leak", 1_000_000)];
+        trend.fill_growth(&mut leak);
+        assert_eq!(leak[0].growth, 1_000_000);
+    }
+
+    #[test]
+    fn decommitting_the_start_of_a_block_keeps_the_rest() {
+        let mut ledger = HeapLedger::default();
+        let alloc = HeapEvent::Alloc {
+            heap: 0,
+            address: 0x10000,
+            size: 0x10000,
+        };
+        ledger.apply(1, alloc, vec![0x2000]);
+        let start = HeapEvent::Decommit {
+            address: 0x10000,
+            size: 0x1000,
+        };
+        ledger.apply(1, start, Vec::new());
+        assert_eq!(ledger.snapshot().stacks[0].live_bytes, 0xf000);
+        let rest = HeapEvent::Decommit {
+            address: 0x11000,
+            size: 0,
+        };
+        ledger.apply(1, rest, Vec::new());
+        assert_eq!(ledger.snapshot().stacks[0].live_bytes, 0);
     }
 }

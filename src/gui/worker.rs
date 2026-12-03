@@ -5,6 +5,7 @@
 //! second, and after every command, this thread publishes a fresh `Model`.
 //! DbgHelp is not thread safe, so it is only ever used from here.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -14,7 +15,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::folders;
-use crate::memory::{HeapRow, build_heap_report, heap_call_paths};
+use crate::memory::{HeapRow, HeapTrend, build_heap_report, heap_call_paths};
 use crate::own::inside_text;
 use crate::profile::{
     CallPath, Filter, HISTORY_SECONDS, Location, Period, Row, StackFrame, Window, build_report,
@@ -31,6 +32,9 @@ use crate::waits::{
 const REFRESH: Duration = Duration::from_secs(1);
 const CALL_PATHS_SHOWN: usize = 8;
 const SOURCE_CONTEXT: u32 = 60;
+/// Heap rows that get a trend line, and the points in each.
+const TREND_ROWS: usize = 200;
+const TREND_POINTS: usize = 60;
 
 /// Creates the profiler on the worker thread, given the PDB folders.
 pub type Start = Box<dyn FnOnce(&[String]) -> Result<Box<dyn System>, String> + Send>;
@@ -66,6 +70,8 @@ pub struct RowKey {
     pub pid: u32,
     pub function: String,
     pub module: String,
+    /// A memory row of VirtualAlloc memory rather than heap memory.
+    pub virtual_alloc: bool,
 }
 
 pub enum Command {
@@ -83,6 +89,9 @@ pub enum Command {
     /// record its CPU, heap and waits from its first moment. None stops
     /// waiting.
     WaitForStart(Option<String>),
+    /// Sort the memory table by growth over the last minute instead of
+    /// by bytes held.
+    HeapByGrowth(bool),
     TrackWaits(bool),
     Pause(bool),
     /// Start or stop measuring without showing anything until the end.
@@ -217,6 +226,12 @@ pub struct Model {
     /// The process whose heap is being recorded.
     pub heap_pid: Option<u32>,
     pub heap_held: u64,
+    /// How much the recorded process holds more than a minute ago.
+    pub heap_growth: i64,
+    pub heap_by_growth: bool,
+    /// What each of the first heap rows held over the last minutes, for
+    /// the trend lines; shorter than `heap_rows`.
+    pub heap_trends: Vec<Vec<f32>>,
     pub heap_dropped: u64,
     pub heap_error: Option<String>,
     /// Why the heap table is empty, once it has been for a while.
@@ -291,6 +306,7 @@ pub fn spawn(
             heap_started: Instant::now(),
             heap_protected: false,
             waiting: None,
+            heap_trend: HeapTrend::default(),
             folder_files: Arc::default(),
             names: HashMap::new(),
             thread_names: HashMap::new(),
@@ -427,6 +443,8 @@ struct Worker {
     /// After WaitForStart: the program, and its processes running then.
     /// A new process of it gets picked and recorded.
     waiting: Option<(String, Vec<u32>)>,
+    /// What each heap row held over time, to see which keep growing.
+    heap_trend: HeapTrend,
     /// Files counted in each folder, filled in by a thread of its own so
     /// that a big folder does not hold up the window.
     folder_files: Arc<Mutex<FolderFiles>>,
@@ -605,6 +623,7 @@ impl Worker {
                 self.save_folders();
             }
             Command::TrackHeap(on) => {
+                self.heap_trend = HeapTrend::default();
                 state.heap_error = None;
                 state.heap_pid = None;
                 state.heap_note = None;
@@ -644,6 +663,7 @@ impl Worker {
                     .filter(|(_, name)| name.eq_ignore_ascii_case(&program))
                     .map(|(pid, _)| pid)
                     .collect();
+                self.heap_trend = HeapTrend::default();
                 state.heap_error = None;
                 state.heap_pid = None;
                 state.heap_note = None;
@@ -669,6 +689,7 @@ impl Worker {
                 state.waiting_for = Some(program.clone());
                 self.waiting = Some((program, running));
             }
+            Command::HeapByGrowth(on) => state.heap_by_growth = on,
             Command::SetPeriod(period) => {
                 self.window.set_period(period);
                 self.wait_window.set_period(period);
@@ -806,7 +827,19 @@ impl Worker {
                     pid: self.state.heap_pid,
                     name: None,
                 };
-                self.state.heap_rows = build_heap_report(snapshot, &recorded, system);
+                let mut rows = build_heap_report(snapshot, &recorded, system);
+                self.heap_trend.record(self.window.next_second(), &rows);
+                self.heap_trend.fill_growth(&mut rows);
+                if self.state.heap_by_growth {
+                    rows.sort_by_key(|row| (Reverse(row.growth), Reverse(row.live_bytes)));
+                }
+                self.state.heap_trends = rows
+                    .iter()
+                    .take(TREND_ROWS)
+                    .map(|row| self.heap_trend.trend(row, TREND_POINTS))
+                    .collect();
+                self.state.heap_growth = self.heap_trend.total_growth();
+                self.state.heap_rows = rows;
                 self.state.heap_held = self.state.heap_rows.iter().map(|r| r.live_bytes).sum();
                 self.state.heap_dropped = snapshot.dropped;
                 self.state.heap_silent = snapshot.events == 0
@@ -823,7 +856,9 @@ impl Worker {
             }
             None => {
                 self.state.heap_rows.clear();
+                self.state.heap_trends.clear();
                 self.state.heap_held = 0;
+                self.state.heap_growth = 0;
             }
         }
 
@@ -866,10 +901,10 @@ impl Worker {
                 View::Heap => {
                     if let (Some(snapshot), Some(row)) = (
                         &snapshot,
-                        self.state
-                            .heap_rows
-                            .iter()
-                            .find(|r| same_row(key, r.pid, &r.function, &r.module)),
+                        self.state.heap_rows.iter().find(|r| {
+                            same_row(key, r.pid, &r.function, &r.module)
+                                && key.virtual_alloc == r.virtual_alloc
+                        }),
                     ) {
                         hot = Some((row.file.clone(), row.line));
                         address = Some(row.address);

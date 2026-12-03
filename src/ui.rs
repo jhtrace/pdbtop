@@ -293,7 +293,7 @@ fn print_heap_report(
     let rows = build_heap_report(snapshot, &options.filter, system);
     let held: u64 = rows.iter().map(|row| row.live_bytes).sum();
     println!(
-        "Heap memory allocated since pdbtop started and not freed yet: {}",
+        "Memory allocated since pdbtop started and not freed yet (heap and VirtualAlloc): {}",
         byte_size(held)
     );
     if snapshot.dropped > 0 {
@@ -304,15 +304,20 @@ fn print_heap_report(
     }
     println!();
     println!(
-        "{:>10} {:>9} {:>9}  {:<40} {:<32} PROCESS",
-        "HELD", "BLOCKS", "ALLOCS", "FUNCTION", "SOURCE"
+        "{:>10} {:>9} {:>9}  {:<12} {:<40} {:<32} PROCESS",
+        "HELD", "BLOCKS", "ALLOCS", "FROM", "FUNCTION", "SOURCE"
     );
     for row in rows.iter().take(top) {
         println!(
-            "{:>10} {:>9} {:>9}  {:<40} {:<32} {} ({})",
+            "{:>10} {:>9} {:>9}  {:<12} {:<40} {:<32} {} ({})",
             byte_size(row.live_bytes),
             row.live_blocks,
             row.allocations,
+            if row.virtual_alloc {
+                "VirtualAlloc"
+            } else {
+                "heap"
+            },
             cut(&row.function, 40),
             cut(&source_text(&row.file, row.line), 32),
             row.process,
@@ -856,6 +861,15 @@ pub fn byte_size(bytes: u64) -> String {
         format!("{:.1} KB", bytes as f64 / 1024.0)
     } else {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// A change in bytes with its sign: "+1.2 MB", "-300.0 KB", "0 B".
+pub fn byte_change(bytes: i64) -> String {
+    match bytes {
+        1.. => format!("+{}", byte_size(bytes as u64)),
+        0 => "0 B".to_string(),
+        _ => format!("-{}", byte_size(bytes.unsigned_abs())),
     }
 }
 

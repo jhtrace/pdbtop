@@ -71,6 +71,12 @@ pub enum HeapEvent {
     Destroy {
         heap: u64,
     },
+    /// The first `size` bytes of the block at `address` were given back;
+    /// 0 means all of it. Only from VirtualFree.
+    Decommit {
+        address: u64,
+        size: u64,
+    },
 }
 
 pub const HEAP_ALLOC_OPCODE: u8 = 33;
@@ -108,6 +114,44 @@ pub fn parse_heap_event(opcode: u8, data: &[u8], pointer_size: usize) -> Option<
         }),
         _ => None,
     }
+}
+
+/// Kernel `PageFault_VirtualAlloc` and `PageFault_VirtualFree` events.
+pub const VIRTUAL_ALLOC_OPCODE: u8 = 98;
+pub const VIRTUAL_FREE_OPCODE: u8 = 99;
+const MEM_COMMIT: u32 = 0x1000;
+const MEM_DECOMMIT: u32 = 0x4000;
+const MEM_RELEASE: u32 = 0x8000;
+
+/// A VirtualAlloc or VirtualFree as a block of a heap 0, with the process
+/// it happened in. Only committed memory counts; reserving address space
+/// costs no memory. Layout: BaseAddress and RegionSize (pointer sized),
+/// then ProcessId and Flags (32 bits each).
+pub fn parse_virtual_event(
+    opcode: u8,
+    data: &[u8],
+    pointer_size: usize,
+) -> Option<(u32, HeapEvent)> {
+    let pointer = |index: usize| {
+        let start = index * pointer_size;
+        data.get(start..start + pointer_size)
+            .map(|chunk| read_pointer(chunk, pointer_size))
+    };
+    let address = pointer(0)?;
+    let size = pointer(1)?;
+    let pid = read_u32(data, 2 * pointer_size)?;
+    let flags = read_u32(data, 2 * pointer_size + 4)?;
+    let event = match opcode {
+        VIRTUAL_ALLOC_OPCODE if flags & MEM_COMMIT != 0 => HeapEvent::Alloc {
+            heap: 0,
+            address,
+            size,
+        },
+        VIRTUAL_FREE_OPCODE if flags & MEM_RELEASE != 0 => HeapEvent::Free { heap: 0, address },
+        VIRTUAL_FREE_OPCODE if flags & MEM_DECOMMIT != 0 => HeapEvent::Decommit { address, size },
+        _ => return None,
+    };
+    Some((pid, event))
 }
 
 pub fn read_u32(data: &[u8], offset: usize) -> Option<u32> {
@@ -221,5 +265,53 @@ mod tests {
 
         let stack = parse_stack_walk(&data, 4).unwrap();
         assert_eq!(stack.frames, vec![0x1000, 0x2000]);
+    }
+
+    #[test]
+    fn virtual_alloc_counts_commits_and_their_release() {
+        let event = |base: u64, size: u64, pid: u32, flags: u32| {
+            let mut data = Vec::new();
+            data.extend_from_slice(&base.to_le_bytes());
+            data.extend_from_slice(&size.to_le_bytes());
+            data.extend_from_slice(&pid.to_le_bytes());
+            data.extend_from_slice(&flags.to_le_bytes());
+            data
+        };
+        let commit = event(0x10000, 0x4000, 42, MEM_COMMIT | 0x2000);
+        assert!(matches!(
+            parse_virtual_event(VIRTUAL_ALLOC_OPCODE, &commit, 8),
+            Some((
+                42,
+                HeapEvent::Alloc {
+                    address: 0x10000,
+                    size: 0x4000,
+                    ..
+                }
+            ))
+        ));
+        let reserve = event(0x10000, 0x4000, 42, 0x2000);
+        assert!(parse_virtual_event(VIRTUAL_ALLOC_OPCODE, &reserve, 8).is_none());
+        let decommit = event(0x10000, 0x1000, 42, MEM_DECOMMIT);
+        assert!(matches!(
+            parse_virtual_event(VIRTUAL_FREE_OPCODE, &decommit, 8),
+            Some((
+                42,
+                HeapEvent::Decommit {
+                    address: 0x10000,
+                    size: 0x1000
+                }
+            ))
+        ));
+        let release = event(0x10000, 0, 42, MEM_RELEASE);
+        assert!(matches!(
+            parse_virtual_event(VIRTUAL_FREE_OPCODE, &release, 8),
+            Some((
+                42,
+                HeapEvent::Free {
+                    address: 0x10000,
+                    ..
+                }
+            ))
+        ));
     }
 }
