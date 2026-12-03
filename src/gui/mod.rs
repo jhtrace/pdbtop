@@ -15,9 +15,10 @@ use eframe::egui::{
 };
 
 use crate::profile::{HISTORY_SECONDS, Location, Period};
+use crate::ui::byte_size;
 use crate::waits::duration_text;
 use theme::*;
-use worker::{Command, Model, PathView, RowKey, View, megabytes};
+use worker::{Command, Model, PathView, RowKey, View};
 
 pub use worker::{Settings, Start};
 
@@ -613,7 +614,7 @@ impl App {
         };
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(megabytes(model.heap_held))
+                RichText::new(byte_size(model.heap_held))
                     .size(18.0)
                     .color(HEAP)
                     .strong(),
@@ -666,7 +667,7 @@ impl App {
                 },
                 bar: Some((row.live_bytes as f64 / max, HEAP)),
                 cells: vec![
-                    megabytes(row.live_bytes),
+                    byte_size(row.live_bytes),
                     row.live_blocks.to_string(),
                     row.allocations.to_string(),
                     byte_size(row.live_bytes / row.live_blocks.max(1)),
@@ -1155,7 +1156,7 @@ impl App {
             }
             let (title, top) = match model.private_bytes {
                 Some(bytes) => (
-                    format!("Memory  ·  {} private", megabytes(bytes)),
+                    format!("Memory  ·  {} private", byte_size(bytes)),
                     model.memory_history.iter().copied().fold(1.0, f32::max) * 1.25,
                 ),
                 None => ("Memory  ·  pick a process".to_string(), 1.0),
@@ -1594,16 +1595,6 @@ fn stack_frame_view(ui: &mut Ui, model: &Model) {
         });
 }
 
-fn byte_size(bytes: u64) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
-    }
-}
-
 fn frame_row(ui: &mut Ui, frame: &Location, selected: bool) -> egui::Response {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::click());
@@ -1666,14 +1657,14 @@ fn status_bar(ui: &mut Ui, model: &Model) {
         ui.label(white(format!("CPU {:.1}%", model.busy_percent)));
         ui.add_space(14.0);
         if let (Some(pid), Some(name)) = (model.selected, &model.selected_name) {
-            let memory = model.private_bytes.map(megabytes).unwrap_or_default();
+            let memory = model.private_bytes.map(byte_size).unwrap_or_default();
             ui.label(white(format!("{name} ({pid})  {memory}")));
             ui.add_space(14.0);
         }
         if model.heap_pid.is_some() {
             ui.label(white(format!(
                 "Heap recording  {}",
-                megabytes(model.heap_held)
+                byte_size(model.heap_held)
             )));
         }
         if let Some(message) = &model.save_message {

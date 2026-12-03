@@ -278,7 +278,7 @@ fn print_heap_report(
     let held: u64 = rows.iter().map(|row| row.live_bytes).sum();
     println!(
         "Heap memory allocated since pdbtop started and not freed yet: {}",
-        megabytes(held)
+        byte_size(held)
     );
     if snapshot.dropped > 0 {
         println!(
@@ -294,7 +294,7 @@ fn print_heap_report(
     for row in rows.iter().take(top) {
         println!(
             "{:>10} {:>9} {:>9}  {:<40} {:<32} {} ({})",
-            megabytes(row.live_bytes),
+            byte_size(row.live_bytes),
             row.live_blocks,
             row.allocations,
             cut(&row.function, 40),
@@ -314,7 +314,7 @@ fn print_heap_report(
     println!();
     println!("Largest: {} in {}", largest.function, largest.process);
     let paths = heap_call_paths(snapshot, largest, system, 3);
-    print_paths(&paths, |bytes| format!("{} held", megabytes(bytes)));
+    print_paths(&paths, |bytes| format!("{} held", byte_size(bytes)));
 }
 
 fn print_paths(paths: &[CallPath], amount: impl Fn(u64) -> String) {
@@ -572,12 +572,12 @@ fn build_detail(
                 row.module,
                 row.process,
                 row.pid,
-                megabytes(row.live_bytes),
+                byte_size(row.live_bytes),
                 row.live_blocks
             );
             let paths = heap_call_paths(snapshot, row, system, CALL_PATHS_SHOWN)
                 .into_iter()
-                .map(|path| (format!("{} held", megabytes(path.samples)), path.frames))
+                .map(|path| (format!("{} held", byte_size(path.samples)), path.frames))
                 .collect();
             (title, paths, row.file.clone(), row.line)
         }
@@ -644,7 +644,7 @@ fn draw_header(
         let held: u64 = screen.heap_rows.iter().map(|row| row.live_bytes).sum();
         first.push(Span::raw(format!(
             "   heap held since start {}",
-            megabytes(held)
+            byte_size(held)
         )));
         if let Some(snapshot) = &screen.heap
             && snapshot.dropped > 0
@@ -674,8 +674,8 @@ fn draw_header(
             if let Some(memory) = system.memory(pid) {
                 text.push_str(&format!(
                     "  private {}  working set {}",
-                    megabytes(memory.private_bytes),
-                    megabytes(memory.working_set)
+                    byte_size(memory.private_bytes),
+                    byte_size(memory.working_set)
                 ));
             }
             second.push(Span::raw(text + "    "));
@@ -722,7 +722,7 @@ fn draw_heap_table(frame: &mut Frame, area: Rect, screen: &mut Screen) {
     let header = TableRow::new(["HELD", "BLOCKS", "ALLOCS", "FUNCTION", "SOURCE", "PROCESS"]);
     let rows = screen.heap_rows.iter().map(|row| {
         TableRow::new(vec![
-            megabytes(row.live_bytes),
+            byte_size(row.live_bytes),
             row.live_blocks.to_string(),
             row.allocations.to_string(),
             row.function.clone(),
@@ -823,8 +823,16 @@ fn frame_source(frame: &Location) -> String {
     }
 }
 
-fn megabytes(bytes: u64) -> String {
-    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+/// "512 B", "27.9 KB", "3.1 MB": small amounts stay readable instead of
+/// showing as 0.0 MB.
+pub fn byte_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }
 
 /// Shortens text to `width` characters for the plain text table.

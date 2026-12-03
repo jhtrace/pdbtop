@@ -22,7 +22,7 @@ use crate::profile::{
 };
 use crate::saved;
 use crate::source::{self, SourceLine, SourceMap};
-use crate::ui::System;
+use crate::ui::{System, byte_size};
 use crate::waits::{
     ThreadStats, WaitPath, WaitRow, WaitStats, WaitWindow, blame, build_wait_report, duration_text,
     wait_kind, wait_paths,
@@ -802,7 +802,7 @@ impl Worker {
                         paths = heap_call_paths(snapshot, row, system, CALL_PATHS_SHOWN)
                             .into_iter()
                             .map(|path| {
-                                path_view(path, |bytes| format!("{} held", megabytes(bytes)))
+                                path_view(path, |bytes| format!("{} held", byte_size(bytes)))
                             })
                             .collect();
                     }
@@ -1208,10 +1208,6 @@ fn percent(part: u64, whole: u64) -> f64 {
     } else {
         part as f64 * 100.0 / whole as f64
     }
-}
-
-pub fn megabytes(bytes: u64) -> String {
-    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
 }
 
 #[cfg(test)]
