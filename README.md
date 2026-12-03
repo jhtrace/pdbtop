@@ -46,6 +46,10 @@ you double-click.
 3. Pick your process on the left. Add the folder with your PDBs on the
    folders page if they are not next to the exe.
 
+On Linux and macOS, download the `.tar.gz` for your system from the same
+page and run `pdbtop` from a terminal (see [Linux](#linux) and
+[macOS](#macos)). There it shows the CPU view.
+
 To try it first without admin rights, run `pdbtop --demo`.
 <sub>All screenshots on this page use `--demo`, which shows made-up data.</sub>
 
@@ -337,6 +341,12 @@ terminal view and the text report. It samples with `perf_event_open` and
 reads function names and lines from the DWARF debug info in your binaries
 (build with `-g`). Heap and wait recording are Windows only for now.
 
+```
+tar xzf pdbtop-v0.4.0-x86_64-linux.tar.gz
+cd pdbtop-v0.4.0-x86_64-linux
+sudo ./pdbtop --name myapp
+```
+
 Sampling needs more rights than a normal user has. Run it with `sudo`, or
 allow it once:
 
@@ -350,8 +360,14 @@ On macOS pdbtop samples one program at a time, the one picked in the
 window or given with `--name` or `--pid`, for the CPU view. It needs root:
 
 ```
-sudo pdbtop --name myapp
+tar xzf pdbtop-v0.4.0-arm64-macos.tar.gz      # x86_64-macos on Intel Macs
+cd pdbtop-v0.4.0-arm64-macos
+xattr -d com.apple.quarantine pdbtop          # downloaded with a browser
+sudo ./pdbtop --name myapp
 ```
+
+The binary is not signed, so a copy downloaded with a browser is blocked
+until the quarantine mark is removed as above.
 
 Function names and lines come from the program's `.dSYM` (run `dsymutil`
 on it, or keep the build's object files where they are). macOS keeps
