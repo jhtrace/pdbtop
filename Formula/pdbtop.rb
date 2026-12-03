@@ -2,24 +2,24 @@
 class Pdbtop < Formula
   desc "Live view of the hottest functions, with source lines"
   homepage "https://github.com/jhtrace/pdbtop"
-  version "0.5.0"
+  version "0.6.0"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/jhtrace/pdbtop/releases/download/v0.5.0/pdbtop-v0.5.0-arm64-macos.tar.gz"
-      sha256 "f742481f3e02027117adf3b554fbc6bd871cf590c5c10ec285b97ad95e902318"
+      url "https://github.com/jhtrace/pdbtop/releases/download/v0.6.0/pdbtop-v0.6.0-arm64-macos.tar.gz"
+      sha256 "30f8b632a7a0344dfba5fb330409fdfbdda9dba1bfe2e375b5d72319631ceb79"
     end
     on_intel do
-      url "https://github.com/jhtrace/pdbtop/releases/download/v0.5.0/pdbtop-v0.5.0-x86_64-macos.tar.gz"
-      sha256 "e44f61ee83c191c1e685ee555102d0538a87033fb7cf4bbbae543e4687503f9d"
+      url "https://github.com/jhtrace/pdbtop/releases/download/v0.6.0/pdbtop-v0.6.0-x86_64-macos.tar.gz"
+      sha256 "b595672c2e79f93f3230d80b137a677307071839b0bf100aba99f3da12c90e96"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/jhtrace/pdbtop/releases/download/v0.5.0/pdbtop-v0.5.0-x86_64-linux.tar.gz"
-      sha256 "467d8bd1d24020f1624b668ef3e08802b0bb9ebe152034c5d923b13697522951"
+      url "https://github.com/jhtrace/pdbtop/releases/download/v0.6.0/pdbtop-v0.6.0-x86_64-linux.tar.gz"
+      sha256 "ad370c2b7d05b9aac3acd72e3fe875cd2a46a68d00fdee90e98f4c0917c877f8"
     end
   end
 
