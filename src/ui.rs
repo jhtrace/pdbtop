@@ -10,7 +10,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Row as TableRow, Table, TableState};
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::memory::{HeapRow, HeapSnapshot, build_heap_report, heap_call_paths};
+use crate::memory::{
+    HeapRow, HeapSnapshot, HeapTrend, build_heap_report, heap_call_paths, heap_rows_with_freed,
+};
 use crate::own::inside_text;
 use crate::profile::{
     CallPath, Filter, KERNEL_FUNCTION, Location, Period, Report, Resolver, Row, Tick, Window,
@@ -18,6 +20,9 @@ use crate::profile::{
 };
 use crate::source::{self, SourceMap};
 use crate::waits::{WaitTick, WaitWindow, build_wait_report, duration_text, wait_paths};
+
+/// The stretch the text report looks for the steepest heap rise in.
+const SPIKE_SECONDS: usize = 5;
 
 /// Memory use of one process, in bytes.
 pub struct Memory {
@@ -91,6 +96,11 @@ pub trait System: Resolver {
     fn replay_seconds(&self) -> usize {
         0
     }
+    /// False for a recording saved with only its final heap, which
+    /// cannot show when memory rose.
+    fn heap_over_time(&self) -> bool {
+        true
+    }
     /// While paused the screen stays frozen, so nothing is kept for saving.
     fn set_paused(&mut self, _paused: bool) {}
     /// After Reset, what is saved starts again from now.
@@ -120,33 +130,49 @@ const WAITS_SETTLE: Duration = Duration::from_millis(2500);
 pub fn print_report(system: &mut dyn System, options: &Options, seconds: u64, top: usize) {
     let mut window = Window::new(Period::All);
     let mut waits: Option<WaitWindow> = None;
-    for _ in 0..seconds {
+    let mut heap = HeapTrend::default();
+    for second in 0..seconds as usize {
         std::thread::sleep(REFRESH);
         window.push(system.take_tick());
         take_waits(system, &mut waits);
+        record_heap(system, options, second + 1, &mut heap);
     }
     if waits.is_some() {
         // Waits are paired up a little late; collect the last ones.
         std::thread::sleep(WAITS_SETTLE);
         take_waits(system, &mut waits);
     }
-    print_reports(&window, waits.as_ref(), system, options, top);
+    print_reports(&window, waits.as_ref(), &heap, system, options, top);
 }
 
 /// The text report of a saved recording, read all at once.
 pub fn print_recording_report(system: &mut dyn System, options: &Options, top: usize) {
     let mut window = Window::new(Period::All);
     let mut waits: Option<WaitWindow> = None;
-    for _ in 0..system.replay_seconds() {
+    let mut heap = HeapTrend::default();
+    for second in 0..system.replay_seconds() {
         window.push(system.take_tick());
         take_waits(system, &mut waits);
+        record_heap(system, options, second + 1, &mut heap);
     }
-    print_reports(&window, waits.as_ref(), system, options, top);
+    print_reports(&window, waits.as_ref(), &heap, system, options, top);
+}
+
+/// What the heap holds after `second` seconds, to find spikes later.
+fn record_heap(system: &mut dyn System, options: &Options, second: usize, heap: &mut HeapTrend) {
+    if !system.heap_over_time() {
+        return;
+    }
+    if let Some(snapshot) = system.heap_snapshot() {
+        let rows = heap_rows_with_freed(&snapshot, &options.filter, system);
+        heap.record(second, &rows);
+    }
 }
 
 fn print_reports(
     window: &Window,
     waits: Option<&WaitWindow>,
+    heap: &HeapTrend,
     system: &mut dyn System,
     options: &Options,
     top: usize,
@@ -157,7 +183,7 @@ fn print_reports(
     print_cpu_report(window, system, options, top);
     if let Some(snapshot) = system.heap_snapshot() {
         println!();
-        print_heap_report(&snapshot, system, options, top);
+        print_heap_report(&snapshot, heap, system, options, top);
     }
     if let Some(waits) = waits {
         println!();
@@ -306,6 +332,7 @@ fn print_stack_frame(system: &mut dyn System, pid: u32, address: u64, function: 
 
 fn print_heap_report(
     snapshot: &HeapSnapshot,
+    trend: &HeapTrend,
     system: &mut dyn System,
     options: &Options,
     top: usize,
@@ -364,6 +391,54 @@ fn print_heap_report(
     println!("Largest: {} in {}", largest.function, largest.process);
     let paths = heap_call_paths(snapshot, largest, system, 3);
     print_paths(&paths, |bytes| format!("{} held", byte_size(bytes)));
+    let all = heap_rows_with_freed(snapshot, &options.filter, system);
+    print_heap_spike(snapshot, trend, &all, system, top);
+}
+
+/// Where the memory rose fastest, and which code took it then, even if it
+/// was freed again afterwards.
+fn print_heap_spike(
+    snapshot: &HeapSnapshot,
+    trend: &HeapTrend,
+    rows: &[HeapRow],
+    system: &mut dyn System,
+    top: usize,
+) {
+    let Some((span, rise)) = trend.steepest_rise(SPIKE_SECONDS) else {
+        return;
+    };
+    let mut rows = rows.to_vec();
+    trend.fill_growth(&mut rows, span);
+    rows.retain(|row| row.growth > 0);
+    rows.sort_by_key(|row| std::cmp::Reverse(row.growth));
+    println!();
+    println!(
+        "Steepest rise: {} within {SPIKE_SECONDS} s, seconds {} to {} of the recording. \
+         Rose most then (at its highest, freed again or not):",
+        byte_change(rise),
+        span.0.saturating_sub(1),
+        span.1
+    );
+    println!();
+    println!(
+        "{:>10} {:>10}  {:<40} {:<32} PROCESS",
+        "ROSE", "HELD NOW", "FUNCTION", "SOURCE"
+    );
+    for row in rows.iter().take(top) {
+        println!(
+            "{:>10} {:>10}  {:<40} {:<32} {} ({})",
+            byte_change(row.growth),
+            byte_size(row.live_bytes),
+            cut(&row.function, 40),
+            cut(&source_text(&row.file, row.line), 32),
+            row.process,
+            row.pid
+        );
+    }
+    if let Some(first) = rows.first() {
+        let paths = heap_call_paths(snapshot, first, system, 3);
+        print_paths(&paths, |bytes| format!("{} held now", byte_size(bytes)));
+    }
 }
 
 fn print_paths(paths: &[CallPath], amount: impl Fn(u64) -> String) {

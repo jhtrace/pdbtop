@@ -519,6 +519,15 @@ fn pressed(row: egui::Response) -> bool {
     row.hovered() && row.ctx.input(|input| input.pointer.primary_pressed())
 }
 
+/// The stretch the heap's ROSE column covers, for the header.
+fn rise_span(period: Period) -> String {
+    match period {
+        Period::All | Period::Last(60) => "in the last minute".to_string(),
+        Period::Last(seconds) => format!("in the last {seconds} s"),
+        Period::Range(..) => "in the picked stretch".to_string(),
+    }
+}
+
 fn section_title(ui: &mut Ui, title: &str) {
     ui.horizontal(|ui| {
         ui.add_space(12.0);
@@ -850,8 +859,9 @@ impl App {
             );
             ui.label(
                 RichText::new(format!(
-                    "{} in the last minute",
-                    byte_change(model.heap_growth)
+                    "rose {} {}",
+                    byte_change(model.heap_growth),
+                    rise_span(model.period)
                 ))
                 .color(if model.heap_growth > 0 {
                     WARNING
@@ -866,11 +876,12 @@ impl App {
                 ui.add_space(12.0);
                 // Right to left: the last one added is shown first.
                 if ui
-                    .selectable_label(model.heap_by_growth, "Growing")
+                    .selectable_label(model.heap_by_growth, "Rose most")
                     .on_hover_text(
-                        "Functions that took the most memory in the last minute and did \
-                         not give it back. Memory that keeps growing minute after minute \
-                         is likely a leak.",
+                        "Functions whose memory rose the most, at its highest, in the \
+                         stretch picked on the chart, or in the last minute when \
+                         everything is shown. Drag across the memory chart around a \
+                         spike to see which code took the memory.",
                     )
                     .clicked()
                 {
@@ -899,7 +910,7 @@ impl App {
 
         let columns = [
             Column::new("HELD", 120.0, true),
-            Column::new("LAST MIN", 100.0, true),
+            Column::new("ROSE", 100.0, true),
             Column::new(TREND, 110.0, false),
             Column::new("BLOCKS", 80.0, true),
             Column::new("AVG SIZE", 90.0, true),
@@ -1567,14 +1578,26 @@ impl App {
                 picked = picked.or(chart.show(ui, half, model, &mut self.drag_from));
                 return;
             }
-            let (title, top) = match model.private_bytes {
-                Some(bytes) => (
-                    format!("Memory  ·  {} private", byte_size(bytes)),
-                    model.memory_history.iter().copied().fold(1.0, f32::max) * 1.25,
-                ),
-                None => ("Memory  ·  pick a process".to_string(), 1.0),
+            // While the heap is recorded its own line shows, so a spike in
+            // it can be picked even when private bytes hardly move.
+            let heap = model.heap_pid.is_some() && model.view == View::Heap;
+            let shown = if heap {
+                &model.heap_history
+            } else {
+                &model.memory_history
             };
-            let series = [(&model.memory_history, HEAP)];
+            let (title, top) = match (heap, model.private_bytes) {
+                (true, _) => (
+                    format!("Heap held  ·  {}", byte_size(model.heap_held)),
+                    shown.iter().copied().fold(1.0, f32::max) * 1.25,
+                ),
+                (false, Some(bytes)) => (
+                    format!("Memory  ·  {} private", byte_size(bytes)),
+                    shown.iter().copied().fold(1.0, f32::max) * 1.25,
+                ),
+                (false, None) => ("Memory  ·  pick a process".to_string(), 1.0),
+            };
+            let series = [(shown, HEAP)];
             let chart = Chart {
                 title: &title,
                 series: &series,

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::folders;
-use crate::memory::{HeapRow, HeapTrend, build_heap_report, heap_call_paths};
+use crate::memory::{GROWTH_SECONDS, HeapRow, HeapTrend, heap_call_paths, heap_rows_with_freed};
 use crate::own::inside_text;
 use crate::profile::{
     CallPath, Filter, HISTORY_SECONDS, Location, Period, Row, StackFrame, Window, build_report,
@@ -215,6 +215,8 @@ pub struct Model {
     pub process_history: VecDeque<f32>,
     /// Private bytes of the selected process, in MB.
     pub memory_history: VecDeque<f32>,
+    /// Heap memory held, in MB, while the heap is recorded.
+    pub heap_history: VecDeque<f32>,
 
     pub processes: Vec<ProcessRow>,
     pub selected: Option<u32>,
@@ -551,9 +553,59 @@ impl Worker {
         }
         for _ in 0..seconds {
             self.step(system);
+            // What the heap held second by second, for picking a spike.
+            if system.heap_over_time()
+                && let Some(snapshot) = system.heap_snapshot()
+            {
+                let rows = heap_rows_with_freed(&snapshot, &self.heap_filter(), system);
+                self.heap_trend.record(self.window.next_second(), &rows);
+            }
         }
         self.state.paused = true;
         self.state.recorded = true;
+    }
+
+    /// What the recorded heap holds this second, for the memory chart.
+    fn heap_held_now(&self, system: &mut dyn System) -> u64 {
+        if self.state.heap_pid.is_none() {
+            return 0;
+        }
+        let Some(snapshot) = system.heap_snapshot() else {
+            return 0;
+        };
+        let filter = self.heap_filter();
+        snapshot
+            .stacks
+            .iter()
+            .filter(|stack| filter.matches(stack.pid, system))
+            .map(|stack| stack.live_bytes)
+            .sum()
+    }
+
+    /// Which processes the heap table covers.
+    fn heap_filter(&self) -> Filter {
+        match &self.following {
+            Some((program, _)) => Filter {
+                pid: None,
+                name: Some(program.clone()),
+            },
+            None => Filter {
+                pid: self.state.heap_pid,
+                name: None,
+            },
+        }
+    }
+
+    /// The seconds the heap's growth is measured over: the stretch picked
+    /// above the table, or the last minute when everything is shown. The
+    /// trend's seconds are one ahead of the window's: the heap at second
+    /// n is taken after n seconds were played.
+    fn heap_span(&self) -> (usize, usize) {
+        match self.state.period {
+            Period::All => self.heap_trend.last(GROWTH_SECONDS),
+            Period::Last(seconds) => self.heap_trend.last(seconds),
+            Period::Range(from, to) => (from + 1, to + 1),
+        }
     }
 
     /// Applies `--pid`/`--name` from the command line, and `--heap`.
@@ -605,6 +657,7 @@ impl Worker {
                 state.frame = None;
                 state.process_history.clear();
                 state.memory_history.clear();
+                state.heap_history.clear();
             }
             Command::SelectRow(row) => {
                 state.row = row;
@@ -811,6 +864,11 @@ impl Worker {
                 memory.private_bytes as f32 / (1024.0 * 1024.0)
             });
             push_limited(&mut self.state.memory_history, megabytes);
+            let heap = self.heap_held_now(system);
+            push_limited(
+                &mut self.state.heap_history,
+                heap as f32 / (1024.0 * 1024.0),
+            );
             self.update_threads(pid, system);
             push_limited(
                 &mut self.state.thread_history,
@@ -845,24 +903,20 @@ impl Worker {
         let snapshot = system.heap_snapshot();
         match &snapshot {
             Some(snapshot) => {
-                let recorded = match &self.following {
-                    Some((program, _)) => Filter {
-                        pid: None,
-                        name: Some(program.clone()),
-                    },
-                    None => Filter {
-                        pid: self.state.heap_pid,
-                        name: None,
-                    },
-                };
+                let recorded = self.heap_filter();
                 self.state.heap_name = match (&self.following, self.state.heap_pid) {
                     (Some((program, _)), _) => program.clone(),
                     (None, Some(pid)) => system.process_name(pid),
                     (None, None) => String::new(),
                 };
-                let mut rows = build_heap_report(snapshot, &recorded, system);
-                self.heap_trend.record(self.window.next_second(), &rows);
-                self.heap_trend.fill_growth(&mut rows);
+                let mut rows = heap_rows_with_freed(snapshot, &recorded, system);
+                if system.heap_over_time() {
+                    self.heap_trend.record(self.window.next_second(), &rows);
+                }
+                let span = self.heap_span();
+                self.heap_trend.fill_growth(&mut rows, span);
+                // Memory freed again still shows when it rose in the stretch.
+                rows.retain(|row| row.live_blocks > 0 || row.growth > 0);
                 if self.state.heap_by_growth {
                     rows.sort_by_key(|row| (Reverse(row.growth), Reverse(row.live_bytes)));
                 }
@@ -871,7 +925,7 @@ impl Worker {
                     .take(TREND_ROWS)
                     .map(|row| self.heap_trend.trend(row, TREND_POINTS))
                     .collect();
-                self.state.heap_growth = self.heap_trend.total_growth();
+                self.state.heap_growth = self.heap_trend.total_growth(span);
                 self.state.heap_rows = rows;
                 self.state.heap_held = self.state.heap_rows.iter().map(|r| r.live_bytes).sum();
                 self.state.heap_dropped = snapshot.dropped;

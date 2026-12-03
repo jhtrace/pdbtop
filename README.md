@@ -10,8 +10,8 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
 </p>
 
-pdbtop shows which of your functions use the CPU, which keep memory that
-keeps growing, and where your threads wait, each with the source file and
+pdbtop shows which of your functions use the CPU, which code took the
+memory when it suddenly rose, and where your threads wait, each with the source file and
 line from your PDBs. It works live on a running program, can wait for a
 program to start and record it from its first moment, and lets Claude Code
 do the same and fix what it finds. No trace files, nothing to install: one
@@ -29,9 +29,11 @@ to the one it woke.</sub>
 - **Your code, not Windows**: time spent in `ntdll.dll`, `KernelBase.dll`
   or the C runtime is counted under the function of yours that called it,
   with the source line of that call.
-- **Memory that keeps growing**: every heap and `VirtualAlloc`
-  allocation with its call stack, what each stack still holds, and how
-  much it grew in the last minute. Sort by `Growing` and leaks come first.
+- **Where memory jumps**: every heap and `VirtualAlloc` allocation with
+  its call stack. Drag across the memory chart around a spike and the
+  table shows which code's memory rose in it, even if it was freed again.
+  Save a recording of each version of your program to see which code
+  holds more in the new one.
 - **From the program's first moment**: type a program's name and pdbtop
   waits for it to start, then records its CPU, memory and waits from
   there. This also works on Windows 10 versions that cannot add heap
@@ -43,8 +45,8 @@ to the one it woke.</sub>
 - **Any stretch of time**: drag across the chart to see only those
   seconds, or save the recording and open it later on another machine.
 - **Works with Claude Code**: `pdbtop mcp` lets Claude record your
-  program, read the hot and leaking call stacks, open the source lines
-  and fix them.
+  program, read the hot call stacks and where memory jumped, open the
+  source lines and fix them.
 
 ## Quick start
 
@@ -135,10 +137,11 @@ data for a program with PDBs and sources, so source lines appear.
 ### Which code holds memory
 
 The Heap memory tab records every allocation with its call stack and
-keeps a running total of what each stack still holds, how much it grew in
-the last minute, and a line of the last 10 minutes. `std::vector` and
-`operator new` are stepped over, so the bytes are charged to your
-function. Sort by `Growing` to put the memory that keeps climbing first.
+keeps a running total of what each stack still holds, how far it rose in
+the stretch picked on the chart, and a line of the last 10 minutes.
+`std::vector` and `operator new` are stepped over, so the bytes are
+charged to your function. Sort by `Rose most` to put the code behind a
+spike first.
 
 ![Heap memory view](docs/heap.png)
 
@@ -294,13 +297,25 @@ HELD        BLOCKS    ALLOCS  FROM          FUNCTION          SOURCE            
 - `HELD` bytes allocated by this function and not freed yet, in KB or
   bytes when it is under a megabyte.
 - `BLOCKS` how many allocations that is.
-- `ALLOCS` every allocation from this function since pdbtop started.
+- `ALLOCS` every allocation from this function since recording started.
 - `FROM` the heap (`malloc`, `new`, `HeapAlloc`) or `VirtualAlloc`.
 
-**Finding leaks.** In the window, the memory table also shows how much
-each function's memory grew in the last minute and a line of the last 10
-minutes. Sort by `Growing`: memory that was taken once stays flat, memory
-that leaks keeps climbing minute after minute.
+**Where memory suddenly rose.** The `ROSE` column shows how far each
+function's memory rose above where it was, at its highest, in the stretch
+picked above the table: the last minute when everything is shown, or the
+seconds dragged across the memory chart. A burst that was freed again
+still shows, so drag around a spike in the chart, sort by `Rose most`, and
+the code that took that memory comes first. The line next to it shows the
+last 10 minutes. This works in a saved recording too.
+
+The text report (`--seconds`, `--open FILE --report`) finds the steepest
+rise by itself: the 5 seconds in which the heap rose the most, which code
+rose then, and its call stacks.
+
+**A new version that uses more memory.** Record the same work with each
+version and save it (`--save old.pdbtop`, `--save new.pdbtop`, or Save in
+the window), then open each file and compare the `HELD` and `ROSE` of the
+same functions. pdbtop does not put two recordings side by side yet.
 
 The function shown is the first frame that is your code: `malloc`,
 `operator new`, `HeapAlloc` and the standard library's containers are
@@ -427,11 +442,11 @@ apply to every recording. The tools:
 | Tool | What it does |
 | --- | --- |
 | `list_processes` | Running processes, id and name, optionally filtered by name. |
-| `record` | Records a pid or a program for 1 to 300 seconds and returns the text report: CPU by function, and with `heap` the memory still held at the end by call stack, with `waits` where threads waited and who woke them. `next_start` waits for the program to start and records it from its first moment. `save` also writes a `.pdbtop` file. |
+| `record` | Records a pid or a program for 1 to 300 seconds and returns the text report: CPU by function, and with `heap` the memory still held at the end and the steepest rise during the recording, by call stack, with `waits` where threads waited and who woke them. `next_start` waits for the program to start and records it from its first moment. `save` also writes a `.pdbtop` file. |
 | `read_recording` | The same report for a saved `.pdbtop` file. |
 
 Then ask, for example, "record myapp.exe with heap for 60 seconds while I
-use it, and fix what leaks". Every tool runs pdbtop itself with options
+open a big file, and find what makes the memory jump". Every tool runs pdbtop itself with options
 it checks first: process ids, program names, numbers, existing folders,
 and only `.pdbtop` files to read or write. Nothing else is run, and no
 setting changes beyond what `--next-start` already does.
