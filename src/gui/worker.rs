@@ -70,6 +70,8 @@ pub struct RowKey {
     pub pid: u32,
     pub function: String,
     pub module: String,
+    /// A memory row of VirtualAlloc memory rather than heap memory.
+    pub virtual_alloc: bool,
 }
 
 pub enum Command {
@@ -907,10 +909,10 @@ impl Worker {
                 View::Heap => {
                     if let (Some(snapshot), Some(row)) = (
                         &snapshot,
-                        self.state
-                            .heap_rows
-                            .iter()
-                            .find(|r| same_row(key, r.pid, &r.function, &r.module)),
+                        self.state.heap_rows.iter().find(|r| {
+                            same_row(key, r.pid, &r.function, &r.module)
+                                && key.virtual_alloc == r.virtual_alloc
+                        }),
                     ) {
                         hot = Some((row.file.clone(), row.line));
                         address = Some(row.address);

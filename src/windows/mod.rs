@@ -7,6 +7,7 @@ mod heap_flags;
 mod process;
 mod session;
 mod symbols;
+mod virtual_alloc;
 mod waits;
 
 use std::collections::HashMap;
@@ -21,6 +22,10 @@ pub use process::{find_pids, hide_own_console, is_elevated, report_crashes, rest
 pub struct WindowsSystem {
     cpu: cpu::CpuSession,
     heap: Option<heap::HeapSession>,
+    /// Recorded along with the heap: memory taken outside it.
+    virtual_alloc: Option<virtual_alloc::VirtualAllocSession>,
+    /// The program whose next start the heap recording waits for.
+    heap_program: Option<String>,
     waits: Option<waits::WaitSession>,
     symbols: symbols::Symbols,
     names: HashMap<u32, String>,
@@ -39,14 +44,20 @@ impl WindowsSystem {
     pub fn start(symbol_paths: &[String], filter: &Filter, heap: bool) -> Result<Self, String> {
         process::enable_profile_privilege()?;
         let cpu = cpu::CpuSession::start()?;
-        let heap = if heap {
-            Some(heap::HeapSession::start(&heap_pids(filter)?)?)
+        let (heap, virtual_alloc) = if heap {
+            let pids = heap_pids(filter)?;
+            (
+                Some(heap::HeapSession::start(&pids)?),
+                Some(virtual_alloc::VirtualAllocSession::start(&pids, None)?),
+            )
         } else {
-            None
+            (None, None)
         };
         Ok(WindowsSystem {
             cpu,
             heap,
+            virtual_alloc,
+            heap_program: None,
             waits: None,
             symbols: symbols::Symbols::new(symbol_paths),
             names: HashMap::new(),
@@ -111,7 +122,13 @@ impl System for WindowsSystem {
     }
 
     fn heap_snapshot(&mut self) -> Option<HeapSnapshot> {
-        Some(self.heap.as_ref()?.snapshot())
+        let mut snapshot = self.heap.as_ref()?.snapshot();
+        if let Some(virtual_alloc) = &self.virtual_alloc {
+            let outside = virtual_alloc.snapshot();
+            snapshot.stacks.extend(outside.stacks);
+            snapshot.dropped += outside.dropped;
+        }
+        Some(snapshot)
     }
 
     fn processes(&mut self) -> Vec<(u32, String)> {
@@ -122,12 +139,19 @@ impl System for WindowsSystem {
         // The old session must be gone before a new one with the same
         // name starts.
         self.heap = None;
+        self.virtual_alloc = None;
         self.heap = Some(heap::HeapSession::start(pids)?);
+        // With no process, the heap recording covers the program waited
+        // for; so does this one.
+        let program = self.heap_program.as_deref().filter(|_| pids.is_empty());
+        self.virtual_alloc = Some(virtual_alloc::VirtualAllocSession::start(pids, program)?);
         Ok(())
     }
 
     fn trace_heap_from_start(&mut self, program: &str) -> Result<(), String> {
-        heap_flags::trace_from_start(program)
+        heap_flags::trace_from_start(program)?;
+        self.heap_program = Some(program.to_string());
+        Ok(())
     }
 
     fn is_32_bit(&mut self, pid: u32) -> bool {
@@ -148,6 +172,7 @@ impl System for WindowsSystem {
 
     fn stop_heap(&mut self) {
         self.heap = None;
+        self.virtual_alloc = None;
     }
 
     fn set_symbol_folders(&mut self, folders: &[String]) {

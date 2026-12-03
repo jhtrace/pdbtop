@@ -21,7 +21,7 @@ use windows_sys::core::GUID;
 
 /// Every session pdbtop may start. All of them are stopped when the
 /// console closes, whether they are running or not.
-pub const SESSION_NAMES: &[&str] = &["pdbtop", "pdbtop-heap", "pdbtop-waits"];
+pub const SESSION_NAMES: &[&str] = &["pdbtop", "pdbtop-heap", "pdbtop-waits", "pdbtop-virtual"];
 
 /// Provider of the `Stack` event (opcode 32) that carries call stacks for
 /// events picked with `TraceStackTracingInfo`.

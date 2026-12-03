@@ -67,6 +67,8 @@ jobs:
           $first = $lines[$start + 1]
           if ($first -notmatch "keep_buffers") { throw "expected keep_buffers to hold the most memory, got: $first" }
           if ($first -notmatch "busy.cpp:") { throw "expected a source line in busy.cpp, got: $first" }
+          $pages = $lines | Where-Object { $_ -match "VirtualAlloc" -and $_ -match "keep_pages" } | Select-Object -First 1
+          if (-not $pages) { throw "expected keep_pages among the VirtualAlloc memory" }
 
       - name: Heap memory of a 32-bit program
         shell: pwsh

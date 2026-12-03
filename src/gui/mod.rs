@@ -653,6 +653,7 @@ impl App {
                     pid: row.pid,
                     function: row.function.clone(),
                     module: row.module.clone(),
+                    virtual_alloc: false,
                 },
                 bar: Some((row.total_percent / max, CPU)),
                 trend: Vec::new(),
@@ -754,6 +755,7 @@ impl App {
             Column::new(TREND, 110.0, false),
             Column::new("BLOCKS", 80.0, true),
             Column::new("AVG SIZE", 90.0, true),
+            Column::new("FROM", 100.0, false),
             Column::new("FUNCTION", 0.0, false),
             Column::new("SOURCE", 230.0, false),
             Column::new("MODULE", 150.0, false),
@@ -773,6 +775,7 @@ impl App {
                     pid: row.pid,
                     function: row.function.clone(),
                     module: row.module.clone(),
+                    virtual_alloc: row.virtual_alloc,
                 },
                 bar: Some((row.live_bytes as f64 / max, HEAP)),
                 trend: model.heap_trends.get(index).cloned().unwrap_or_default(),
@@ -782,6 +785,12 @@ impl App {
                     String::new(),
                     row.live_blocks.to_string(),
                     byte_size(row.live_bytes / row.live_blocks.max(1)),
+                    if row.virtual_alloc {
+                        "VirtualAlloc"
+                    } else {
+                        "heap"
+                    }
+                    .to_string(),
                     row.function.clone(),
                     source_text(&row.file, row.line),
                     row.module.clone(),
@@ -911,6 +920,7 @@ impl App {
                     pid: row.pid,
                     function: row.function.clone(),
                     module: row.module.clone(),
+                    virtual_alloc: false,
                 },
                 bar: Some((row.stats.total as f64 / max, WAIT)),
                 trend: Vec::new(),
@@ -1012,6 +1022,7 @@ impl App {
                     pid,
                     function: tid.to_string(),
                     module: "thread".to_string(),
+                    virtual_alloc: false,
                 })));
             }
             return;
@@ -1046,6 +1057,7 @@ impl App {
                     pid: model.selected.unwrap_or(0),
                     function: row.tid.to_string(),
                     module: "thread".to_string(),
+                    virtual_alloc: false,
                 },
                 bar: Some((row.cpu_percent / max, THREAD)),
                 trend: Vec::new(),

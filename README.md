@@ -264,18 +264,27 @@ pdbtop --name myapp --heap
 
 With `--heap`, pdbtop records every heap allocation and free in the
 chosen process together with its call stack, and keeps a running total of
-the bytes each call stack still holds:
+the bytes each call stack still holds. Memory the program takes straight
+from Windows with `VirtualAlloc` (custom allocators, pools, big buffers)
+is recorded the same way:
 
 ```
-HELD        BLOCKS    ALLOCS    FUNCTION          SOURCE            PROCESS
-48.0 MB     768       768       Cache::Insert     cache.cpp:43      myapp.exe (4242)
- 2.1 MB     1100      9310      Parser::Parse     parser.cpp:148    myapp.exe (4242)
+HELD        BLOCKS    ALLOCS  FROM          FUNCTION          SOURCE            PROCESS
+48.0 MB     768       768     heap          Cache::Insert     cache.cpp:43      myapp.exe (4242)
+ 8.0 MB     128       128     VirtualAlloc  Pool::Grow        pool.cpp:77       myapp.exe (4242)
+ 2.1 MB     1100      9310    heap          Parser::Parse     parser.cpp:148    myapp.exe (4242)
 ```
 
 - `HELD` bytes allocated by this function and not freed yet, in KB or
   bytes when it is under a megabyte.
 - `BLOCKS` how many allocations that is.
 - `ALLOCS` every allocation from this function since pdbtop started.
+- `FROM` the heap (`malloc`, `new`, `HeapAlloc`) or `VirtualAlloc`.
+
+**Finding leaks.** In the window, the memory table also shows how much
+each function's memory grew in the last minute and a line of the last 10
+minutes. Sort by `Growing`: memory that was taken once stays flat, memory
+that leaks keeps climbing minute after minute.
 
 The function shown is the first frame that is your code: `malloc`,
 `operator new`, `HeapAlloc` and the standard library's containers are
@@ -290,8 +299,10 @@ What to keep in mind:
   program runs slower while `--heap` is on, noticeably so if it allocates
   a lot. The CPU view stays as light as before.
 - It covers the Windows heap, which is what `malloc`, `new` and
-  `HeapAlloc` use. Memory taken directly with `VirtualAlloc` or by custom
-  allocators that do not use the heap is not counted.
+  `HeapAlloc` use, and committed `VirtualAlloc` memory. The pages the heap
+  itself takes with `VirtualAlloc` are left out, since its blocks already
+  count them. A `VirtualFree` is matched by the block's start address, so
+  freeing only part of a block is not seen.
 - At most 8 processes can be watched at once.
 
 ## Waits: where threads stop, and who holds them up

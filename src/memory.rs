@@ -12,6 +12,11 @@ use crate::events::{HeapEvent, StackWalk};
 use crate::own::{is_system_module, is_user_code};
 use crate::profile::{CallPath, Filter, Location, Resolver, is_kernel};
 
+/// First frame of a call stack of VirtualAlloc memory, to keep it apart
+/// from heap memory in the same snapshot. It is a kernel address, so the
+/// code that reads frames skips it like the other kernel frames.
+pub const VIRTUAL_ALLOC_MARK: u64 = u64::MAX;
+
 /// Allocations waiting for their stack event. Stacks normally follow
 /// right away, so this only guards against stacks that never come.
 const MAX_WAITING: usize = 100_000;
@@ -308,6 +313,8 @@ pub struct HeapRow {
     pub allocations: u64,
     /// Bytes held now minus GROWTH_SECONDS ago (see `HeapTrend`).
     pub growth: i64,
+    /// Memory taken with VirtualAlloc, outside the heap.
+    pub virtual_alloc: bool,
 }
 
 /// The code that asked for the memory: the first frame of the program's
@@ -351,17 +358,43 @@ fn blame(pid: u32, frames: &[u64], resolver: &mut dyn Resolver) -> (usize, Locat
         })
 }
 
+fn is_virtual_alloc(stack: &StackTotals) -> bool {
+    stack.frames.first() == Some(&VIRTUAL_ALLOC_MARK)
+}
+
+/// Whether a VirtualAlloc was made by the heap (or malloc, new) for its
+/// own use rather than directly by the program.
+fn through_heap(stack: &StackTotals, resolver: &mut dyn Resolver) -> bool {
+    stack
+        .frames
+        .iter()
+        .filter(|address| !is_kernel(**address))
+        .any(|address| {
+            let location = resolver.locate(stack.pid, *address);
+            let module = location.module.to_ascii_lowercase();
+            (ALLOCATOR_MODULES.contains(&module.as_str()) && location.function.contains("Heap"))
+                || ALLOCATOR_FUNCTIONS.contains(&location.function.as_str())
+                || location.function.starts_with("operator new")
+        })
+}
+
 pub fn build_heap_report(
     snapshot: &HeapSnapshot,
     filter: &Filter,
     resolver: &mut dyn Resolver,
 ) -> Vec<HeapRow> {
-    let mut rows: HashMap<(u32, String, String), HeapRow> = HashMap::new();
+    let mut rows: HashMap<(u32, String, String, bool), HeapRow> = HashMap::new();
     // The line shown for a function is the one whose stack holds the most.
-    let mut best_line: HashMap<(u32, String, String), u64> = HashMap::new();
+    let mut best_line: HashMap<(u32, String, String, bool), u64> = HashMap::new();
 
     for stack in &snapshot.stacks {
         if !filter.matches(stack.pid, resolver) {
+            continue;
+        }
+        let virtual_alloc = is_virtual_alloc(stack);
+        // The heap gets its own memory with VirtualAlloc too; that memory
+        // already shows as the heap blocks in it.
+        if virtual_alloc && through_heap(stack, resolver) {
             continue;
         }
         let (index, location) = blame(stack.pid, &stack.frames, resolver);
@@ -370,6 +403,7 @@ pub fn build_heap_report(
             stack.pid,
             location.module.clone(),
             location.function.clone(),
+            virtual_alloc,
         );
         let row = rows.entry(key.clone()).or_insert_with(|| HeapRow {
             pid: stack.pid,
@@ -383,6 +417,7 @@ pub fn build_heap_report(
             live_blocks: 0,
             allocations: 0,
             growth: 0,
+            virtual_alloc,
         });
         row.live_bytes += stack.live_bytes;
         row.live_blocks += stack.live_blocks;
@@ -417,7 +452,10 @@ pub fn heap_call_paths(
 
     let mut merged: HashMap<Vec<(String, String, u32)>, CallPath> = HashMap::new();
     for stack in &snapshot.stacks {
-        if stack.pid != row.pid || stack.live_blocks == 0 {
+        if stack.pid != row.pid
+            || stack.live_blocks == 0
+            || is_virtual_alloc(stack) != row.virtual_alloc
+        {
             continue;
         }
         let (start, location) = blame(stack.pid, &stack.frames, resolver);
@@ -466,10 +504,15 @@ pub const TREND_SECONDS: usize = 600;
 /// program with countless small call sites cannot make this grow forever.
 const MAX_TREND_ROWS: usize = 2000;
 
-type RowId = (u32, String, String);
+type RowId = (u32, String, String, bool);
 
 fn row_id(row: &HeapRow) -> RowId {
-    (row.pid, row.module.clone(), row.function.clone())
+    (
+        row.pid,
+        row.module.clone(),
+        row.function.clone(),
+        row.virtual_alloc,
+    )
 }
 
 /// What each memory row held, one point a second, to tell memory that
@@ -753,6 +796,7 @@ mod tests {
             live_blocks: 1,
             allocations: 1,
             growth: 0,
+            virtual_alloc: false,
         }
     }
 
