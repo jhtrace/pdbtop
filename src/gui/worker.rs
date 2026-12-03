@@ -5,7 +5,7 @@
 //! second, and after every command, this thread publishes a fresh `Model`.
 //! DbgHelp is not thread safe, so it is only ever used from here.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -422,6 +422,10 @@ struct Worker {
 struct FolderFiles {
     symbols: HashMap<PathBuf, Option<usize>>,
     sources: HashMap<PathBuf, Option<usize>>,
+    /// Folders being counted now, so a later change does not start a
+    /// second count of the same folder.
+    counting_symbols: HashSet<PathBuf>,
+    counting_sources: HashSet<PathBuf>,
 }
 
 impl FolderFiles {
@@ -1077,11 +1081,22 @@ impl Worker {
             // A removed folder is counted again if it comes back.
             files.symbols.retain(|folder, _| symbols.contains(folder));
             files.sources.retain(|folder, _| sources.contains(folder));
-            let new = |list: &[PathBuf], known: &HashMap<PathBuf, Option<usize>>| {
-                let new = list.iter().filter(|folder| !known.contains_key(*folder));
-                new.cloned().collect::<Vec<_>>()
+            let new = |list: &[PathBuf],
+                       known: &HashMap<PathBuf, Option<usize>>,
+                       counting: &mut HashSet<PathBuf>| {
+                let new = list
+                    .iter()
+                    .filter(|folder| !known.contains_key(*folder) && !counting.contains(*folder))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                counting.extend(new.iter().cloned());
+                new
             };
-            (new(symbols, &files.symbols), new(sources, &files.sources))
+            let files = &mut *files;
+            (
+                new(symbols, &files.symbols, &mut files.counting_symbols),
+                new(sources, &files.sources, &mut files.counting_sources),
+            )
         };
         if new_symbols.is_empty() && new_sources.is_empty() {
             return;
@@ -1097,12 +1112,18 @@ impl Worker {
             };
             for folder in new_symbols {
                 let n = folders::count_files(&folder, folders::is_symbol_file);
-                lock().symbols.insert(folder, n);
+                let mut files = lock();
+                files.counting_symbols.remove(&folder);
+                files.symbols.insert(folder, n);
+                drop(files);
                 show();
             }
             for folder in new_sources {
                 let n = folders::count_files(&folder, folders::is_source_file);
-                lock().sources.insert(folder, n);
+                let mut files = lock();
+                files.counting_sources.remove(&folder);
+                files.sources.insert(folder, n);
+                drop(files);
                 show();
             }
         });

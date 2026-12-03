@@ -12,7 +12,7 @@ use crate::folders;
 
 const GOOD: egui::Color32 = egui::Color32::from_rgb(0x89, 0xd1, 0x85);
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     Symbols,
     Sources,
@@ -125,17 +125,10 @@ impl App {
         };
         // A list just changed here shows at once; the worker's copy
         // catches up when it has handled the change.
-        let pending = match &self.pending_folders {
-            Some((pending_kind, pending)) if *pending_kind == kind => {
-                if pending == list {
-                    self.pending_folders = None;
-                    None
-                } else {
-                    Some(pending.clone())
-                }
-            }
-            _ => None,
-        };
+        if self.pending_folders.get(&kind) == Some(list) {
+            self.pending_folders.remove(&kind);
+        }
+        let pending = self.pending_folders.get(&kind).cloned();
         let list = pending.as_ref().unwrap_or(list);
         let mut change = None;
         card(ui, |ui| {
@@ -229,7 +222,7 @@ impl App {
             },
         }
         self.folder_error = None;
-        self.pending_folders = Some((kind, list.clone()));
+        self.pending_folders.insert(kind, list.clone());
         self.send(match kind {
             Kind::Symbols => Command::SetSymbolFolders(list),
             Kind::Sources => Command::SetSourceFolders(list),
