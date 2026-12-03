@@ -227,6 +227,12 @@ fn print_cpu_report(window: &Window, system: &mut dyn System, options: &Options,
 
     let Some(hottest) = report.rows.first() else {
         println!("No CPU samples matched.");
+        if options.filter.pid.is_some() || options.filter.name.is_some() {
+            println!(
+                "The program used no CPU while recording. Use it during the run, for example \
+                 type or click in it."
+            );
+        }
         return;
     };
     println!();
@@ -317,8 +323,9 @@ fn print_heap_report(
         );
         if snapshot.events == 0 {
             println!(
-                "Some Windows 10 versions do not pass heap recording on to a program that is \
-                 already running. The window can record the program from its next start \
+                "A program that sits idle allocates nothing, so use it during the run. If it \
+                 still shows 0, some Windows 10 versions do not pass heap recording on to a \
+                 program that is already running. The window can record the program from its next start \
                  instead: Heap memory tab, \"Record ... from its next start\"."
             );
         }

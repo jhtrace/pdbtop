@@ -1,6 +1,3 @@
-// No console window on double click; see windows::use_parent_console.
-#![cfg_attr(windows, windows_subsystem = "windows")]
-
 mod capture;
 mod demo;
 // The ETW decoders are Windows only; Linux shares the event types.
@@ -109,7 +106,7 @@ struct Args {
 
 fn main() -> ExitCode {
     #[cfg(windows)]
-    windows::use_parent_console();
+    windows::report_crashes();
     // Quit quietly when the reader of a piped report goes away (`| head`)
     // instead of panicking on the failed write.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -200,7 +197,7 @@ fn run_window(args: &Args) -> Result<(), String> {
         };
         let start: gui::Start =
             Box::new(move |_: &[String]| Ok(Box::new(replay) as Box<dyn System>));
-        return gui::run(start, settings);
+        return open_window(start, settings);
     }
 
     // What the window records can be saved with its Save button.
@@ -213,6 +210,12 @@ fn run_window(args: &Args) -> Result<(), String> {
         };
         Ok(Box::new(capture::Taped::new(system, None)) as Box<dyn System>)
     });
+    open_window(start, settings)
+}
+
+fn open_window(start: gui::Start, settings: gui::Settings) -> Result<(), String> {
+    #[cfg(windows)]
+    windows::hide_own_console();
     gui::run(start, settings)
 }
 
@@ -278,11 +281,7 @@ fn show(system: Box<dyn System>, options: &Options, args: &Args) -> Result<(), S
     let system = system.as_mut();
     match args.seconds {
         Some(seconds) => ui::print_report(system, options, seconds, args.top),
-        None => {
-            #[cfg(windows)]
-            windows::open_own_console();
-            ui::run_live(system, options).map_err(|e| e.to_string())?
-        }
+        None => ui::run_live(system, options).map_err(|e| e.to_string())?,
     }
     Ok(())
 }

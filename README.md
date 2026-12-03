@@ -186,11 +186,9 @@ pdbtop --name myapp --seconds 60 --save run.pdbtop    record without a window, l
 pdbtop --open run.pdbtop    open a saved recording
 ```
 
-pdbtop.exe is a window program, so a double click opens no console. The
-terminal view opens in a console window of its own. A text report prints
-to the terminal you started it from, but an interactive prompt does not
-wait for it: pipe it (`| more`, or `| Out-Host` in PowerShell) or redirect
-it to a file.
+Started from a terminal, pdbtop runs in that terminal, which waits for it
+and shows its report or error. Started with a double click, it opens only
+the window.
 
 The table adds up everything since pdbtop started, so rows settle down
 instead of jumping around. Above the table, `1 min` and `5 s` show only the

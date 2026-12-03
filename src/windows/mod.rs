@@ -16,7 +16,7 @@ use crate::profile::{Filter, Location, Resolver, StackFrame, Tick};
 use crate::ui::{Memory, System, ThreadInfo};
 use crate::waits::WaitTick;
 
-pub use process::{is_elevated, open_own_console, restart_elevated, use_parent_console};
+pub use process::{hide_own_console, is_elevated, report_crashes, restart_elevated};
 
 pub struct WindowsSystem {
     cpu: cpu::CpuSession,
