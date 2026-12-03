@@ -32,6 +32,8 @@ pub fn run(start: Start, settings: Settings) -> Result<(), String> {
             .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([900.0, 560.0])
             .with_icon(icon()),
+        #[cfg(windows)]
+        wgpu_options: gpu::options(),
         ..Default::default()
     };
     eframe::run_native(
@@ -44,6 +46,61 @@ pub fn run(start: Start, settings: Settings) -> Result<(), String> {
         }),
     )
     .map_err(|e| format!("could not open the window: {e}"))
+}
+
+#[cfg(windows)]
+mod gpu {
+    //! Which graphics adapter draws the window.
+    //!
+    //! The VMware display driver (vm3dmp.sys) can crash Windows when a
+    //! program frees what it drew with OpenGL on it, which wgpu falls back
+    //! to when Direct3D 12 has no hardware adapter, as in a VMware VM. So
+    //! pdbtop never draws with OpenGL there: a real GPU through Direct3D 12
+    //! comes first, then Direct3D 12's software renderer (WARP).
+
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
+    use eframe::wgpu::{Adapter, Backend, DeviceType};
+
+    const VMWARE: u32 = 0x15ad;
+
+    pub fn options() -> WgpuConfiguration {
+        let mut config = WgpuConfiguration::default();
+        if let WgpuSetup::CreateNew(setup) = &mut config.wgpu_setup {
+            setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| {
+                let usable = |adapter: &&Adapter| {
+                    surface.is_none_or(|surface| adapter.is_surface_supported(surface))
+                };
+                let rank = |adapter: &Adapter| {
+                    let info = adapter.get_info();
+                    // OpenGL adapters carry no PCI vendor id in wgpu, so the
+                    // driver's own strings are checked too ("SVGA3D").
+                    let text = format!("{} {} {}", info.name, info.driver, info.driver_info)
+                        .to_lowercase();
+                    let vmware =
+                        info.vendor == VMWARE || text.contains("vmware") || text.contains("svga");
+                    let gpu = matches!(
+                        info.device_type,
+                        DeviceType::DiscreteGpu | DeviceType::IntegratedGpu
+                    );
+                    match info.backend {
+                        Backend::Dx12 if gpu && !vmware => 0,
+                        Backend::Dx12 if info.device_type == DeviceType::Cpu => 1,
+                        Backend::Dx12 | Backend::Vulkan => 2,
+                        _ if vmware => 9,
+                        _ => 3,
+                    }
+                };
+                adapters
+                    .iter()
+                    .filter(usable)
+                    .min_by_key(|adapter| rank(adapter))
+                    .filter(|adapter| rank(adapter) < 9)
+                    .cloned()
+                    .ok_or_else(|| "no graphics adapter can draw the window".to_string())
+            }));
+        }
+        config
+    }
 }
 
 /// The window and taskbar icon. The exe also carries it as a resource
