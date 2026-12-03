@@ -240,6 +240,8 @@ pub struct Model {
     pub heap_silent: bool,
     /// The program waited for after WaitForStart, until it starts.
     pub waiting_for: Option<String>,
+    /// The program last caught by WaitForStart, and its process id.
+    pub caught: Option<(String, u32)>,
 
     pub wait_rows: Vec<WaitRow>,
     /// The process whose waits are being recorded.
@@ -280,7 +282,7 @@ pub struct Model {
 pub fn spawn(
     start: Start,
     settings: Settings,
-    model: Arc<Mutex<Model>>,
+    model: Arc<Mutex<Arc<Model>>>,
     commands: Receiver<Command>,
     ctx: egui::Context,
 ) -> std::thread::JoinHandle<()> {
@@ -418,7 +420,7 @@ fn heap_note(progress: &HeapProgress) -> String {
 const WAITS_DELAY: usize = 2;
 
 struct Worker {
-    model: Arc<Mutex<Model>>,
+    model: Arc<Mutex<Arc<Model>>>,
     ctx: egui::Context,
     window: Window,
     wait_window: WaitWindow,
@@ -1091,6 +1093,7 @@ impl Worker {
         let Some(pid) = started else {
             return;
         };
+        self.state.caught = Some((program.clone(), pid));
         self.waiting = None;
         self.state.waiting_for = None;
         self.apply(Command::SelectProcess(Some(pid)), system);
@@ -1154,8 +1157,9 @@ impl Worker {
         // the model.
         let files = self.folder_files.lock().unwrap_or_else(|p| p.into_inner());
         let mut model = self.model.lock().unwrap_or_else(|p| p.into_inner());
-        *model = self.state.clone();
-        files.copy_to(&mut model);
+        let mut state = self.state.clone();
+        files.copy_to(&mut state);
+        *model = Arc::new(state);
         drop(model);
         drop(files);
         self.ctx.request_repaint();
@@ -1250,7 +1254,9 @@ impl Worker {
         std::thread::spawn(move || {
             let lock = || files.lock().unwrap_or_else(|p| p.into_inner());
             let show = || {
-                lock().copy_to(&mut model.lock().unwrap_or_else(|p| p.into_inner()));
+                lock().copy_to(Arc::make_mut(
+                    &mut model.lock().unwrap_or_else(|p| p.into_inner()),
+                ));
                 ctx.request_repaint();
             };
             for folder in new_symbols {

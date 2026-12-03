@@ -25,6 +25,7 @@ pub const WAIT: Color32 = Color32::from_rgb(0xc5, 0x86, 0xc0);
 pub const FUNCTION: Color32 = Color32::from_rgb(0xdc, 0xdc, 0xaa);
 pub const HOT_LINE: Color32 = Color32::from_rgb(0x4b, 0x35, 0x12);
 pub const WARNING: Color32 = Color32::from_rgb(0xcc, 0xa7, 0x00);
+pub const GOOD: Color32 = Color32::from_rgb(0x89, 0xd1, 0x85);
 
 pub fn apply(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);

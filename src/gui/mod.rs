@@ -6,9 +6,11 @@ mod setup;
 mod theme;
 mod worker;
 
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui, vec2,
@@ -18,7 +20,7 @@ use crate::profile::{HISTORY_SECONDS, Location, Period};
 use crate::ui::{byte_change, byte_size};
 use crate::waits::duration_text;
 use theme::*;
-use worker::{Command, Model, PathView, RowKey, View};
+use worker::{Command, Model, PathView, ProcessRow, RowKey, View};
 
 pub use worker::{Settings, Start};
 
@@ -110,10 +112,21 @@ fn icon() -> egui::IconData {
 }
 
 struct App {
-    model: Arc<Mutex<Model>>,
+    model: Arc<Mutex<Arc<Model>>>,
     commands: Sender<Command>,
     worker: Option<JoinHandle<()>>,
     process_filter: String,
+    /// Process ids in the order the list shows them. While the pointer is
+    /// over the list the order stays put, so a row does not move away
+    /// between pressing and releasing the mouse button.
+    process_order: Vec<u32>,
+    list_hovered: bool,
+    /// The process just clicked, shown as picked until the worker has
+    /// switched to it.
+    picking: Option<Option<u32>>,
+    /// The program last caught after waiting for it, and when the window
+    /// first showed that, so the notice can go away after a while.
+    caught_shown: Option<((String, u32), Instant)>,
     symbol_input: String,
     source_input: String,
     folder_error: Option<String>,
@@ -136,14 +149,21 @@ struct App {
 
 impl App {
     fn new(ctx: egui::Context, start: Start, settings: Settings) -> Self {
-        let model = Arc::new(Mutex::new(Model::default()));
+        let model = Arc::new(Mutex::new(Arc::new(Model::default())));
         let (commands, receiver) = mpsc::channel();
+        // A slow frame (one CPU, no graphics card) can make a click take
+        // longer than egui's 0.8 seconds, and egui then drops it.
+        ctx.options_mut(|options| options.input_options.max_click_duration = 5.0);
         let worker = worker::spawn(start, settings, model.clone(), receiver, ctx);
         App {
             model,
             commands,
             worker: Some(worker),
             process_filter: String::new(),
+            process_order: Vec::new(),
+            list_hovered: false,
+            picking: None,
+            caught_shown: None,
             symbol_input: String::new(),
             source_input: String::new(),
             folder_error: None,
@@ -224,16 +244,19 @@ impl eframe::App for App {
             return;
         }
 
-        egui::Panel::bottom("details")
-            .resizable(true)
-            .default_size(330.0)
-            .size_range(120.0..=700.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(EDITOR)
-                    .stroke(Stroke::new(1.0, BORDER)),
-            )
-            .show(ui, |ui| self.details(ui, &model));
+        // While waiting for a program there is nothing to look at yet.
+        if model.waiting_for.is_none() {
+            egui::Panel::bottom("details")
+                .resizable(true)
+                .default_size(330.0)
+                .size_range(120.0..=700.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(EDITOR)
+                        .stroke(Stroke::new(1.0, BORDER)),
+                )
+                .show(ui, |ui| self.details(ui, &model));
+        }
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(EDITOR))
@@ -329,52 +352,131 @@ impl App {
         // Leaves room for the symbols summary at the bottom.
         let list_height = (ui.available_height() - 96.0).max(120.0);
 
-        egui::ScrollArea::vertical()
+        if self.picking == Some(model.selected) {
+            self.picking = None;
+        }
+        let selected = self.picking.unwrap_or(model.selected);
+        // While waiting for a program, no running process is the one shown.
+        let waiting = model.waiting_for.is_some();
+        if let Some(program) = &model.waiting_for {
+            self.waiting_row(ui, program);
+        }
+        self.update_process_order(model);
+        let by_pid: HashMap<u32, &ProcessRow> =
+            model.processes.iter().map(|p| (p.pid, p)).collect();
+
+        let mut pick = None;
+        let list = egui::ScrollArea::vertical()
             .id_salt("processes")
             .max_height(list_height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if side_row(ui, model.selected.is_none(), "All processes", "", None).clicked() {
-                    self.send(Command::SelectProcess(None));
+                let all = selected.is_none() && !waiting;
+                if pressed(side_row(ui, all, "All processes", "", None)) {
+                    pick = Some(None);
                 }
                 // A program that is not running yet can be waited for.
                 let typed = self.process_filter.trim();
-                if !typed.is_empty() && model.opened.is_none() && model.waiting_for.is_none() {
+                if !typed.is_empty() && model.opened.is_none() && !waiting {
                     let program = crate::profile::program_file_name(typed);
                     let label = format!("Wait for {program} to start  ");
-                    if side_row(ui, false, &label, "records everything", None)
+                    let row = side_row(ui, false, &label, "records everything", None)
                         .on_hover_text(
                             "Start the program after this. pdbtop picks it the moment it \
-                             starts and records its CPU, heap memory and waits from then.",
-                        )
-                        .clicked()
-                    {
+                         starts and records its CPU, heap memory and waits from then.",
+                        );
+                    if pressed(row) {
                         self.send(Command::WaitForStart(Some(program)));
                     }
                 }
                 let filter = self.process_filter.to_lowercase();
-                for process in &model.processes {
+                for pid in &self.process_order {
+                    let Some(process) = by_pid.get(pid) else {
+                        continue;
+                    };
                     if !filter.is_empty()
                         && !process.name.to_lowercase().contains(&filter)
                         && !process.pid.to_string().starts_with(&filter)
                     {
                         continue;
                     }
-                    let selected = model.selected == Some(process.pid);
                     let label = format!("{}  ", process.name);
                     let mut detail = process.pid.to_string();
                     if process.is_32_bit {
                         detail.push_str("  32-bit");
                     }
                     let cpu = (process.cpu_percent >= 0.05).then_some(process.cpu_percent);
-                    if side_row(ui, selected, &label, &detail, cpu).clicked() {
-                        self.send(Command::SelectProcess(Some(process.pid)));
+                    let picked = !waiting && selected == Some(*pid);
+                    let row = side_row(ui, picked, &label, &detail, cpu);
+                    if pressed(row) {
+                        pick = Some(Some(*pid));
                     }
                 }
             });
+        self.list_hovered = ui.rect_contains_pointer(list.inner_rect);
+        if let Some(pid) = pick
+            && (pid != selected || waiting)
+        {
+            // Picking a process stops waiting for the program.
+            if waiting {
+                self.send(Command::WaitForStart(None));
+            }
+            self.picking = Some(pid);
+            self.send(Command::SelectProcess(pid));
+        }
 
         self.setup_summary(ui, model);
     }
+}
+
+impl App {
+    /// Above the process list while waiting for a program to start.
+    fn waiting_row(&self, ui: &mut Ui, program: &str) {
+        let (rect, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::hover());
+        ui.painter().rect_filled(rect, 0.0, SELECTED);
+        ui.painter().rect_stroke(
+            rect.shrink(0.5),
+            0.0,
+            Stroke::new(1.0, ACCENT),
+            egui::StrokeKind::Inside,
+        );
+        let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(8.0, 0.0))));
+        row.horizontal_centered(|ui| {
+            ui.add(egui::Spinner::new().size(14.0).color(ACCENT));
+            ui.label(RichText::new(format!("Waiting for {program}")).color(TEXT_BRIGHT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if pressed(ui.small_button("Cancel")) {
+                    self.send(Command::WaitForStart(None));
+                }
+            });
+        });
+        ui.add_space(4.0);
+    }
+
+    /// The worker sorts processes by CPU every second. The list follows
+    /// that order except while the pointer is over it: then rows keep
+    /// their places, gone processes drop out and new ones go last.
+    fn update_process_order(&mut self, model: &Model) {
+        if !self.list_hovered {
+            self.process_order = model.processes.iter().map(|p| p.pid).collect();
+            return;
+        }
+        let running: HashSet<u32> = model.processes.iter().map(|p| p.pid).collect();
+        self.process_order.retain(|pid| running.contains(pid));
+        let shown: HashSet<u32> = self.process_order.iter().copied().collect();
+        for process in &model.processes {
+            if !shown.contains(&process.pid) {
+                self.process_order.push(process.pid);
+            }
+        }
+    }
+}
+
+/// Picks on the press of the button rather than its release, so the
+/// pick takes even when the window is slow to draw the next frame.
+fn pressed(row: egui::Response) -> bool {
+    row.hovered() && row.ctx.input(|input| input.pointer.primary_pressed())
 }
 
 fn section_title(ui: &mut Ui, title: &str) {
@@ -449,7 +551,11 @@ impl App {
                 bottom: 6,
             })
             .show(ui, |ui| {
-                self.waiting_banner(ui, model);
+                if let Some(program) = &model.waiting_for {
+                    self.waiting_screen(ui, program);
+                    return;
+                }
+                self.caught_banner(ui, model);
                 self.charts(ui, model);
                 ui.add_space(10.0);
                 match model.view {
@@ -518,8 +624,9 @@ impl App {
         // Editor-style actions on the right of the tab bar, right to left:
         // pause, reset, and how much time the table covers.
         let mut right = bar.right() - 8.0;
-        // A saved recording that was opened can only be looked at.
-        if model.opened.is_none() {
+        // A saved recording that was opened can only be looked at, and
+        // nothing can be recorded while waiting for a program to start.
+        if model.opened.is_none() && model.waiting_for.is_none() {
             self.recording_actions(ui, bar, &mut right, model);
         }
         right -= 12.0;
@@ -836,35 +943,69 @@ impl App {
         });
     }
 
-    /// While waiting for a program to start: what happens then, and a way
-    /// to stop waiting.
-    fn waiting_banner(&mut self, ui: &mut Ui, model: &Model) {
-        let Some(program) = &model.waiting_for else {
+    /// While waiting for a program to start: only that, with a way to
+    /// stop waiting. Nothing can be recorded until the program runs.
+    fn waiting_screen(&self, ui: &mut Ui, program: &str) {
+        ui.add_space(ui.available_height() / 4.0);
+        ui.vertical_centered(|ui| {
+            ui.add(egui::Spinner::new().size(40.0).color(ACCENT));
+            ui.add_space(14.0);
+            ui.label(
+                RichText::new(format!("Waiting for {program} to start"))
+                    .size(20.0)
+                    .color(TEXT_BRIGHT),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(
+                    "Start the program now. The moment it starts, pdbtop picks it and \
+                     records its CPU, heap memory and waits from its first moment.",
+                )
+                .color(TEXT_DIM),
+            );
+            ui.add_space(16.0);
+            if pressed(ui.button("Cancel")) {
+                self.send(Command::WaitForStart(None));
+            }
+        });
+    }
+
+    /// For a few seconds after the program waited for has started.
+    fn caught_banner(&mut self, ui: &mut Ui, model: &Model) {
+        const SHOWN: Duration = Duration::from_secs(15);
+        let Some(caught) = &model.caught else {
             return;
         };
+        let since = match &self.caught_shown {
+            Some((shown, since)) if shown == caught => *since,
+            _ => {
+                self.caught_shown = Some((caught.clone(), Instant::now()));
+                Instant::now()
+            }
+        };
+        if since.elapsed() > SHOWN {
+            return;
+        }
+        let (program, pid) = caught;
         egui::Frame::new()
             .fill(SIDE)
-            .stroke(Stroke::new(1.0, ACCENT))
+            .stroke(Stroke::new(1.0, GOOD))
             .corner_radius(4)
             .inner_margin(10)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    ui.label(RichText::new("●").color(GOOD));
                     ui.label(
                         RichText::new(format!(
-                            "Waiting for {program} to start. The moment it does, pdbtop \
-                             picks it and records its CPU, heap memory and waits from the start."
+                            "{program} started ({pid}). Recording its CPU, heap memory and \
+                             waits from its start."
                         ))
                         .color(TEXT_BRIGHT),
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Cancel").clicked() {
-                            self.send(Command::WaitForStart(None));
-                        }
-                    });
                 });
             });
         ui.add_space(10.0);
+        ui.ctx().request_repaint_after(SHOWN);
     }
 
     fn waits_area(&mut self, ui: &mut Ui, model: &Model) {
