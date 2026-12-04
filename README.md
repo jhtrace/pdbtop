@@ -35,8 +35,7 @@ to the one it woke.</sub>
   Record each version of your program and `--compare` the two files to
   see which functions hold more memory or use more CPU in the new one.
 - **From the program's first moment**: type a program's name and pdbtop
-  waits for it to start, then records its CPU, memory and waits from
-  there. This also works on Windows 10 versions that cannot add heap
+  waits for it to start, then records its CPU and memory from there. This also works on Windows 10 versions that cannot add heap
   recording to a program already running.
 - **Where threads wait**: locks, condition variables, sleeps and file I/O,
   and for each wait the code that woke the thread.
@@ -207,9 +206,12 @@ pdbtop mcp                  serve Claude Code and other MCP clients (see below)
 To record a program from its very first moment, start pdbtop before it.
 In the window, type the program's name in the process filter and click
 "Wait for myapp.exe to start"; from the command line, add `--next-start`.
-While it waits, the window shows a spinner and Cancel and nothing else.
-When the program starts, pdbtop picks it, says so, and records its CPU,
-heap memory and waits from then on. If that first process exits and the
+While it waits, the window shows that it is waiting and Cancel, and nothing else.
+When the program starts, pdbtop picks it, says so, and records its CPU
+and heap memory from then on. Waits are not recorded while waiting, as
+that would make Windows take a call stack on every context switch of the
+machine for the whole wait; turn them on in the Waits view once the
+program runs, or add `--waits` to `--next-start`. If that first process exits and the
 program goes on in a new one (a launcher, a restart), pdbtop moves to the
 new one. This also records the heap on Windows 10 versions that do not
 pass heap recording on to a program that is already running.

@@ -69,7 +69,9 @@ pub trait System: Resolver {
         Err("Recording waits is not available on this system yet.".to_string())
     }
     /// Starts recording waits of every process of `program` (like
-    /// `app.exe`) that starts from now on, from its first wait.
+    /// `app.exe`) that starts from now on, from its first wait. Only
+    /// `--next-start --waits` uses it, which is for Windows.
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn start_waits_for(&mut self, _program: &str) -> Result<(), String> {
         Err("Recording waits is not available on this system yet.".to_string())
     }

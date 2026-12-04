@@ -69,6 +69,28 @@ impl WindowsSystem {
     }
 }
 
+/// The size of the screen without the taskbar, as the window sees it
+/// before it is made aware of display scaling.
+pub fn work_area() -> Option<(f32, f32)> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETWORKAREA, SystemParametersInfoW};
+
+    let mut area = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: SPI_GETWORKAREA writes one RECT to the pointer given.
+    let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) };
+    (ok != 0).then(|| {
+        (
+            (area.right - area.left) as f32,
+            (area.bottom - area.top) as f32,
+        )
+    })
+}
+
 /// The processes picked by --pid or --name.
 pub fn find_filter_pids(filter: &Filter) -> Result<Vec<u32>, String> {
     match (filter.pid, &filter.name) {

@@ -762,13 +762,14 @@ impl Worker {
                     Ok(()) => self.heap_started = Instant::now(),
                     Err(error) => state.heap_error = Some(error),
                 }
-                // Waits too are recorded from the program's first one.
+                // Waits are not recorded while waiting: Windows would take
+                // a call stack on every context switch of the machine for
+                // as long as the wait lasts. The Waits view records the
+                // program once it runs.
                 state.wait_error = None;
                 state.wait_pid = None;
+                system.stop_waits();
                 self.wait_window.clear();
-                if let Err(error) = system.start_waits_for(&program) {
-                    state.wait_error = Some(error);
-                }
                 // The program is only noticed while sampling runs.
                 if state.paused {
                     self.stale_waits = WAITS_DELAY + 1;
@@ -1228,10 +1229,6 @@ impl Worker {
         if system.heap_snapshot().is_some() {
             self.state.heap_pid = Some(pid);
             self.heap_protected = system.is_protected(pid);
-        }
-        // Already recording its waits since it started.
-        if self.state.wait_error.is_none() {
-            self.state.wait_pid = Some(pid);
         }
     }
 
