@@ -89,8 +89,8 @@ struct Args {
     #[arg(long)]
     waits: bool,
 
-    /// Wait for the --name program to start, then record its CPU, heap and
-    /// waits from its first moment. Works also on Windows versions that do
+    /// Wait for the --name program to start, then record its CPU and heap
+    /// (and waits, with --waits) from its first moment. Works also on Windows versions that do
     /// not pass heap recording on to a program already running.
     #[arg(long)]
     next_start: bool,
@@ -407,7 +407,10 @@ fn record_next_start(
     // its first moments is missed.
     system.trace_heap_from_start(&program)?;
     system.start_heap(&[])?;
-    system.start_waits_for(&program)?;
+    // Waits cost the whole machine while waiting, so only when asked for.
+    if args.waits {
+        system.start_waits_for(&program)?;
+    }
     eprintln!("Waiting for {program} to start...");
     let waited = std::time::Instant::now();
     let pid = loop {

@@ -35,11 +35,13 @@ const FRAME_GAP: Duration = Duration::from_millis(33);
 const SOFTWARE_FRAME_GAP: Duration = Duration::from_millis(66);
 
 pub fn run(start: Start, settings: Settings) -> Result<(), String> {
+    let (size, maximized) = first_size();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("pdbtop")
-            .with_inner_size([1360.0, 860.0])
-            .with_min_inner_size([900.0, 560.0])
+            .with_inner_size(size)
+            .with_maximized(maximized)
+            .with_min_inner_size([640.0, 480.0])
             .with_icon(icon()),
         #[cfg(windows)]
         wgpu_options: gpu::options(),
@@ -62,6 +64,24 @@ pub fn run(start: Start, settings: Settings) -> Result<(), String> {
         }),
     )
     .map_err(|e| format!("could not open the window: {e}"))
+}
+
+/// 1360 by 860, or the whole screen where that does not fit, as on the
+/// small screen of a VM; otherwise the right side, with the source, would
+/// start off the screen.
+fn first_size() -> ([f32; 2], bool) {
+    const SIZE: [f32; 2] = [1360.0, 860.0];
+    #[cfg(windows)]
+    {
+        // Room for the title bar and the window's border.
+        const FRAME: f32 = 48.0;
+        if let Some((width, height)) = crate::windows::work_area()
+            && (width < SIZE[0] + FRAME || height < SIZE[1] + FRAME)
+        {
+            return ([width.min(SIZE[0]), (height - FRAME).min(SIZE[1])], true);
+        }
+    }
+    (SIZE, false)
 }
 
 #[cfg(windows)]
@@ -423,7 +443,7 @@ impl App {
                     let row = side_row(ui, false, &label, "records everything", None)
                         .on_hover_text(
                             "Start the program after this. pdbtop picks it the moment it \
-                         starts and records its CPU, heap memory and waits from then.",
+                         starts and records its CPU and heap memory from then.",
                         );
                     if pressed(row) {
                         self.send(Command::WaitForStart(Some(program)));
@@ -483,7 +503,7 @@ impl App {
         );
         let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(8.0, 0.0))));
         row.horizontal_centered(|ui| {
-            ui.add(egui::Spinner::new().size(14.0).color(ACCENT));
+            waiting_dots(ui, 14.0);
             ui.label(RichText::new(format!("Waiting for {program}")).color(TEXT_BRIGHT));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if pressed(ui.small_button("Cancel")) {
@@ -1000,7 +1020,7 @@ impl App {
     fn waiting_screen(&self, ui: &mut Ui, program: &str, model: &Model) {
         ui.add_space(ui.available_height() / 4.0);
         ui.vertical_centered(|ui| {
-            ui.add(egui::Spinner::new().size(40.0).color(ACCENT));
+            waiting_dots(ui, 40.0);
             ui.add_space(14.0);
             ui.label(
                 RichText::new(format!("Waiting for {program} to start"))
@@ -1011,22 +1031,17 @@ impl App {
             ui.label(
                 RichText::new(
                     "Start the program now. The moment it starts, pdbtop picks it and \
-                     records its CPU, heap memory and waits from its first moment.",
+                     records its CPU and heap memory from its first moment.",
                 )
                 .color(TEXT_DIM),
             );
             // What could not be set up is lost once the program starts.
-            for (what, error) in [
-                ("Heap memory", &model.heap_error),
-                ("Waits", &model.wait_error),
-            ] {
-                if let Some(error) = error {
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(format!("{what} will not be recorded: {error}"))
-                            .color(WARNING),
-                    );
-                }
+            if let Some(error) = &model.heap_error {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!("Heap memory will not be recorded: {error}"))
+                        .color(WARNING),
+                );
             }
             ui.add_space(16.0);
             if pressed(ui.button("Cancel")) {
@@ -1062,8 +1077,8 @@ impl App {
                     ui.label(RichText::new("●").color(GOOD));
                     ui.label(
                         RichText::new(format!(
-                            "{program} started ({pid}). Recording its CPU, heap memory and \
-                             waits from its start."
+                            "{program} started ({pid}). Recording its CPU and heap memory \
+                             from its start."
                         ))
                         .color(TEXT_BRIGHT),
                     );
@@ -1740,10 +1755,11 @@ fn last(history: &std::collections::VecDeque<f32>) -> f32 {
 
 impl App {
     fn details(&mut self, ui: &mut Ui, model: &Model) {
-        let stacks_width = (ui.available_width() * 0.42).max(320.0);
+        // Drag the line between the two to give the source more room.
+        let stacks_width = (ui.available_width() * 0.38).max(260.0);
         egui::Panel::left("stacks")
             .default_size(stacks_width)
-            .size_range(240.0..=900.0)
+            .size_range(160.0..=(ui.available_width() - 200.0).max(160.0))
             .frame(egui::Frame::new().fill(EDITOR))
             .show(ui, |ui| {
                 let tabs = match model.view {
@@ -2341,4 +2357,23 @@ fn paint_folder_icon(ui: &mut Ui) {
         Color32::from_rgb(0xc0, 0x9a, 0x53),
     );
     painter.rect_filled(body, 1.5, Color32::from_rgb(0xdc, 0xb6, 0x67));
+}
+
+/// A slow ring of dots for waiting. egui's spinner redraws the window at
+/// full frame rate, which costs a lot where the window is drawn without a
+/// graphics card, as in many VMs; four steps a second are enough here.
+fn waiting_dots(ui: &mut Ui, size: f32) {
+    const DOTS: usize = 8;
+    const STEP: Duration = Duration::from_millis(250);
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    let now = (ui.input(|input| input.time) / STEP.as_secs_f64()) as usize % DOTS;
+    let radius = size * 0.38;
+    for index in 0..DOTS {
+        let angle = index as f32 / DOTS as f32 * std::f32::consts::TAU;
+        let at = rect.center() + vec2(angle.cos(), angle.sin()) * radius;
+        let behind = (now + DOTS - index) % DOTS;
+        let color = ACCENT.gamma_multiply(1.0 - behind as f32 / DOTS as f32);
+        ui.painter().circle_filled(at, size * 0.07, color);
+    }
+    ui.ctx().request_repaint_after(STEP);
 }
