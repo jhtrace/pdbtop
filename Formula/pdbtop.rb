@@ -2,24 +2,24 @@
 class Pdbtop < Formula
   desc "Find the functions that use CPU, leak memory and wait, with source lines"
   homepage "https://github.com/jhtrace/pdbtop"
-  version "0.7.0"
+  version "0.7.1"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/jhtrace/pdbtop/releases/download/v0.7.0/pdbtop-v0.7.0-arm64-macos.tar.gz"
-      sha256 "a1e3a55445989757e254b29178104da1cb77b4f5e266282000a81fc094b3ed04"
+      url "https://github.com/jhtrace/pdbtop/releases/download/v0.7.1/pdbtop-v0.7.1-arm64-macos.tar.gz"
+      sha256 "25ebf34813ba7946f02a4ea39fc94ef4f33f72b432352148a459a535fc23878e"
     end
     on_intel do
-      url "https://github.com/jhtrace/pdbtop/releases/download/v0.7.0/pdbtop-v0.7.0-x86_64-macos.tar.gz"
-      sha256 "b8932fa18f4c69fe9c8dd9fdffa8a8bfb0e6b20aa3484f2d0c85cbc090d75bc8"
+      url "https://github.com/jhtrace/pdbtop/releases/download/v0.7.1/pdbtop-v0.7.1-x86_64-macos.tar.gz"
+      sha256 "1e50be41e3974fee7e8055608c912583c70c3347edea9873d33b1007da244544"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/jhtrace/pdbtop/releases/download/v0.7.0/pdbtop-v0.7.0-x86_64-linux.tar.gz"
-      sha256 "54dc64b59a5a971cd19bedd3dd721e19854dcf9f9ca066f0b22a8ebebae45063"
+      url "https://github.com/jhtrace/pdbtop/releases/download/v0.7.1/pdbtop-v0.7.1-x86_64-linux.tar.gz"
+      sha256 "a2c1049afbe700f9d2ea42521a7a6d7b5a4a076c57680eb774dc306e8d4ad07e"
     end
   end
 
