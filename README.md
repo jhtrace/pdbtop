@@ -540,8 +540,8 @@ reads function names and lines from the DWARF debug info in your binaries
 (build with `-g`). Heap and wait recording are Windows only for now.
 
 ```
-tar xzf pdbtop-v0.7.0-x86_64-linux.tar.gz
-cd pdbtop-v0.7.0-x86_64-linux
+tar xzf pdbtop-v0.7.1-x86_64-linux.tar.gz
+cd pdbtop-v0.7.1-x86_64-linux
 sudo ./pdbtop --name myapp
 ```
 
@@ -558,8 +558,8 @@ On macOS pdbtop samples one program at a time, the one picked in the
 window or given with `--name` or `--pid`, for the CPU view. It needs root:
 
 ```
-tar xzf pdbtop-v0.7.0-arm64-macos.tar.gz      # x86_64-macos on Intel Macs
-cd pdbtop-v0.7.0-arm64-macos
+tar xzf pdbtop-v0.7.1-arm64-macos.tar.gz      # x86_64-macos on Intel Macs
+cd pdbtop-v0.7.1-arm64-macos
 xattr -d com.apple.quarantine pdbtop          # downloaded with a browser
 sudo ./pdbtop --name myapp
 ```
