@@ -90,7 +90,7 @@ jobs:
       - name: Record a program from its start with --next-start
         shell: pwsh
         run: |
-          $pdbtop = Start-Process -FilePath .\target\release\pdbtop.exe -ArgumentList "--name", "busy", "--next-start", "--seconds", "6", "--top", "5" -RedirectStandardOutput next.txt -RedirectStandardError next-err.txt -PassThru
+          $pdbtop = Start-Process -FilePath .\target\release\pdbtop.exe -ArgumentList "--name", "busy", "--next-start", "--waits", "--seconds", "6", "--top", "5" -RedirectStandardOutput next.txt -RedirectStandardError next-err.txt -PassThru
           Start-Sleep -Seconds 4
           $busy = Start-Process -FilePath tests\busy\busy.exe -ArgumentList 30, memory -PassThru
           if (-not $pdbtop.WaitForExit(60000)) { Stop-Process -Id $pdbtop.Id; throw "pdbtop did not finish" }
