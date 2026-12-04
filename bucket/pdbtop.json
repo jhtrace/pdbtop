@@ -1,12 +1,12 @@
 {
-    "version": "0.6.0",
-    "description": "Live view of the hottest functions on Windows, with source lines from your PDBs",
+    "version": "0.7.0",
+    "description": "Find the functions that use CPU, leak memory and wait on Windows, with source lines from your PDBs",
     "homepage": "https://github.com/jhtrace/pdbtop",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/jhtrace/pdbtop/releases/download/v0.6.0/pdbtop-v0.6.0-x86_64-windows.zip",
-            "hash": "718ce782577517615574e091361aca8e6b496ddb5a8f560a3bc26dd707659a41"
+            "url": "https://github.com/jhtrace/pdbtop/releases/download/v0.7.0/pdbtop-v0.7.0-x86_64-windows.zip",
+            "hash": "4db8fe700d6211f4bc87534cd6ae49e33273121cc4a455d939e983f81ca20524"
         }
     },
     "bin": "pdbtop.exe"
