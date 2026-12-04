@@ -1838,7 +1838,9 @@ impl App {
             empty_note(ui, "Click a row to see how the program got there.");
             return;
         }
-        egui::ScrollArea::vertical()
+        // Scrolls sideways too, so a long function name never stops the
+        // line to the source view from being dragged.
+        egui::ScrollArea::both()
             .id_salt("stacks")
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -2087,17 +2089,21 @@ fn stack_frame_view(ui: &mut Ui, model: &Model) {
 }
 
 fn frame_row(ui: &mut Ui, frame: &Location, selected: bool) -> egui::Response {
-    let width = ui.available_width();
+    let function =
+        ui.painter()
+            .layout_no_wrap(frame.function.clone(), FontId::monospace(12.5), FUNCTION);
+    let function_width = function.size().x;
+    let source = source_text(&frame.file, frame.line);
+    // As wide as the text, so a long row can be scrolled to.
+    let text_width = 40.0 + function_width + 8.0 * source.chars().count() as f32 + 12.0;
+    let width = ui.available_width().max(text_width);
     let (rect, response) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::click());
-    let painter = ui.painter();
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     if selected {
         painter.rect_filled(rect, 0.0, SELECTED);
     } else if response.hovered() {
         painter.rect_filled(rect, 0.0, HOVER);
     }
-    let function =
-        painter.layout_no_wrap(frame.function.clone(), FontId::monospace(12.5), FUNCTION);
-    let function_width = function.size().x;
     painter.galley(
         Pos2::new(
             rect.left() + 28.0,
@@ -2106,10 +2112,10 @@ fn frame_row(ui: &mut Ui, frame: &Location, selected: bool) -> egui::Response {
         function,
         FUNCTION,
     );
-    painter.with_clip_rect(rect).text(
+    painter.text(
         Pos2::new(rect.left() + 40.0 + function_width, rect.center().y),
         Align2::LEFT_CENTER,
-        source_text(&frame.file, frame.line),
+        source,
         FontId::proportional(12.0),
         TEXT_FAINT,
     );
