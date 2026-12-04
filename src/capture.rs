@@ -114,6 +114,11 @@ pub struct Taped {
     paused: bool,
     /// The heap totals last kept, to keep only what changed.
     heap: HashMap<StackId, (u64, u64, u64)>,
+    /// The heap taken for this second, handed to the next heap_snapshot
+    /// call instead of copying every call stack again.
+    heap_now: Option<HeapSnapshot>,
+    /// The same for the threads of the watched process.
+    threads_now: Option<(u32, Vec<ThreadInfo>)>,
 }
 
 impl Taped {
@@ -126,6 +131,8 @@ impl Taped {
             waits: WaitTick::default(),
             paused: false,
             heap: HashMap::new(),
+            heap_now: None,
+            threads_now: None,
         }
     }
 
@@ -162,11 +169,12 @@ impl Taped {
                 .memory(pid)
                 .map(|m| (pid, m.private_bytes, m.working_set));
             let threads = self.inner.threads(pid);
-            let threads = threads
-                .into_iter()
-                .map(|t| (t.tid, t.name, t.start_address))
+            let saved = threads
+                .iter()
+                .map(|t| (t.tid, t.name.clone(), t.start_address))
                 .collect();
-            second.threads = Some((pid, threads));
+            second.threads = Some((pid, saved));
+            self.threads_now = Some((pid, threads));
         }
         second.heap = self.heap_changes();
         self.recording.seconds.push_back(second);
@@ -192,6 +200,7 @@ impl Taped {
             }
         }
         self.heap = seen;
+        self.heap_now = Some(snapshot);
         Some(changes)
     }
 
@@ -348,18 +357,20 @@ impl System for Taped {
         self.inner.memory(pid)
     }
     fn heap_snapshot(&mut self) -> Option<HeapSnapshot> {
-        self.inner.heap_snapshot()
+        self.heap_now.take().or_else(|| self.inner.heap_snapshot())
     }
     fn processes(&mut self) -> Vec<(u32, String)> {
         self.inner.processes()
     }
     fn start_heap(&mut self, pids: &[u32]) -> Result<(), String> {
+        self.heap_now = None;
         self.inner.start_heap(pids)
     }
     fn trace_heap_from_start(&mut self, program: &str) -> Result<(), String> {
         self.inner.trace_heap_from_start(program)
     }
     fn stop_heap(&mut self) {
+        self.heap_now = None;
         self.inner.stop_heap();
     }
     fn is_32_bit(&mut self, pid: u32) -> bool {
@@ -381,7 +392,10 @@ impl System for Taped {
         self.inner.stop_waits();
     }
     fn threads(&mut self, pid: u32) -> Vec<ThreadInfo> {
-        self.inner.threads(pid)
+        match self.threads_now.take() {
+            Some((taken, threads)) if taken == pid => threads,
+            _ => self.inner.threads(pid),
+        }
     }
     fn watch(&mut self, pid: Option<u32>) {
         self.watched = pid;
@@ -736,6 +750,21 @@ mod tests {
             assert_eq!(held(replay.heap_snapshot().unwrap()), *expected);
         }
         assert_ne!(kept.first(), kept.last(), "the demo heap should change");
+    }
+
+    /// The heap taken for a second is handed out once, then the next ask
+    /// gets a fresh one; stopping the heap drops it.
+    #[test]
+    fn the_heap_of_a_second_is_handed_out_once() {
+        let mut taped = Taped::new(Box::new(DemoSystem::new(true)), Some(4242));
+        taped.take_tick();
+        assert!(taped.heap_now.is_some());
+        assert!(taped.heap_snapshot().is_some());
+        assert!(taped.heap_now.is_none());
+        assert!(taped.heap_snapshot().is_some());
+        taped.take_tick();
+        taped.stop_heap();
+        assert!(taped.heap_snapshot().is_none());
     }
 
     #[test]
