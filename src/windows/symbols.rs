@@ -87,8 +87,13 @@ impl Symbols {
         if self.cache.len() >= MAX_CACHED_ADDRESSES {
             self.cache.clear();
         }
-        let location = self.resolve(pid, address);
-        self.cache.insert((pid, address), location.clone());
+        let (location, settled) = self.resolve(pid, address);
+        // An address outside every known module may be in a DLL the
+        // program has not loaded yet, as right after it starts; it is
+        // looked up again later instead of staying a raw address.
+        if settled {
+            self.cache.insert((pid, address), location.clone());
+        }
         location
     }
 
@@ -102,7 +107,9 @@ impl Symbols {
         Some(super::frame::stack_frame(handle, address))
     }
 
-    fn resolve(&mut self, pid: u32, address: u64) -> Location {
+    /// The location, and whether it is final: false when the address is
+    /// in no module known yet.
+    fn resolve(&mut self, pid: u32, address: u64) -> (Location, bool) {
         let unknown = Location {
             function: format!("0x{address:x}"),
             module: "?".to_string(),
@@ -110,7 +117,7 @@ impl Symbols {
             line: 0,
         };
         let Some(handle) = self.process(pid) else {
-            return unknown;
+            return (unknown, true);
         };
 
         let module = match module_name(handle, address) {
@@ -119,7 +126,7 @@ impl Symbols {
                 self.refresh_modules(pid);
                 match module_name(handle, address) {
                     Some(name) => name,
-                    None => return unknown,
+                    None => return (unknown, false),
                 }
             }
         };
@@ -130,12 +137,13 @@ impl Symbols {
             Some((file, line)) => (Some(file), line),
             None => (None, 0),
         };
-        Location {
+        let location = Location {
             function: printable(&function),
             module: printable(&module),
             file: file.map(|file| printable(&file)),
             line,
-        }
+        };
+        (location, true)
     }
 
     /// Opens the process and loads its module list the first time we see it.

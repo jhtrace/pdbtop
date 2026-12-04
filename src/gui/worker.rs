@@ -318,6 +318,7 @@ pub fn spawn(
             following: None,
             alive_pids: HashSet::new(),
             heap_trend: HeapTrend::default(),
+            heap_now: None,
             folder_files: Arc::default(),
             names: HashMap::new(),
             thread_names: HashMap::new(),
@@ -463,6 +464,10 @@ struct Worker {
     alive_pids: HashSet<u32>,
     /// What each heap row held over time, to see which keep growing.
     heap_trend: HeapTrend,
+    /// The heap as taken with this second's samples, for the update that
+    /// follows. Taking it means copying every call stack, so it is taken
+    /// once a second, not once for the chart and again for the table.
+    heap_now: Option<HeapSnapshot>,
     /// Files counted in each folder, filled in by a thread of its own so
     /// that a big folder does not hold up the window.
     folder_files: Arc<Mutex<FolderFiles>>,
@@ -533,6 +538,7 @@ impl Worker {
         if self.state.paused {
             return false;
         }
+        self.heap_now = system.heap_snapshot();
         self.record_history(&tick, system);
         self.window.push(tick);
         if let Some(waits) = waits {
@@ -556,7 +562,7 @@ impl Worker {
         }
         for _ in 0..seconds {
             self.step(system);
-            if let Some(snapshot) = system.heap_snapshot() {
+            if let Some(snapshot) = self.take_heap_snapshot(system) {
                 self.record_heap_trend(&snapshot, system);
             }
         }
@@ -579,12 +585,17 @@ impl Worker {
         rows
     }
 
+    /// The heap taken with this second's samples, else a fresh one.
+    fn take_heap_snapshot(&mut self, system: &mut dyn System) -> Option<HeapSnapshot> {
+        self.heap_now.take().or_else(|| system.heap_snapshot())
+    }
+
     /// What the recorded heap holds this second, for the memory chart.
     fn heap_held_now(&self, system: &mut dyn System) -> u64 {
         if self.state.heap_pid.is_none() {
             return 0;
         }
-        let Some(snapshot) = system.heap_snapshot() else {
+        let Some(snapshot) = &self.heap_now else {
             return 0;
         };
         let filter = self.heap_filter();
@@ -851,7 +862,7 @@ impl Worker {
     fn update(&mut self, system: &mut dyn System) {
         if self.state.recording.is_some() {
             self.state.history_end = self.window.next_second();
-            if let Some(snapshot) = system.heap_snapshot() {
+            if let Some(snapshot) = self.take_heap_snapshot(system) {
                 self.record_heap_trend(&snapshot, system);
             }
             self.publish();
@@ -918,7 +929,7 @@ impl Worker {
             .and_then(|pid| system.memory(pid))
             .map(|memory| memory.private_bytes);
 
-        let snapshot = system.heap_snapshot();
+        let snapshot = self.take_heap_snapshot(system);
         match &snapshot {
             Some(snapshot) => {
                 self.state.heap_name = match (&self.following, self.state.heap_pid) {

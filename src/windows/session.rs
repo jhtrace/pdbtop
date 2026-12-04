@@ -78,8 +78,12 @@ impl Session {
 
         // If the console is closed or Ctrl+C kills us, stop the sessions
         // first. A real-time session nobody reads would keep running.
+        // Windows keeps every handler added, so it is added only once.
+        static HANDLER: std::sync::Once = std::sync::Once::new();
         // SAFETY: `on_console_close` has the signature Windows expects.
-        unsafe { SetConsoleCtrlHandler(Some(on_console_close), TRUE) };
+        HANDLER.call_once(|| unsafe {
+            SetConsoleCtrlHandler(Some(on_console_close), TRUE);
+        });
 
         Ok(Session { handle, name })
     }

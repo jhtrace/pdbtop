@@ -425,51 +425,63 @@ impl App {
         let by_pid: HashMap<u32, &ProcessRow> =
             model.processes.iter().map(|p| (p.pid, p)).collect();
 
+        // The rows of the list: "All processes", then, for a typed name
+        // that can be waited for, that program, then the processes.
+        let typed = self.process_filter.trim();
+        let wait_row = (!typed.is_empty() && model.opened.is_none() && !waiting)
+            .then(|| crate::profile::program_file_name(typed));
+        let filter = self.process_filter.to_lowercase();
+        let shown: Vec<&ProcessRow> = self
+            .process_order
+            .iter()
+            .filter_map(|pid| by_pid.get(pid).copied())
+            .filter(|process| {
+                filter.is_empty()
+                    || process.name.to_lowercase().contains(&filter)
+                    || process.pid.to_string().starts_with(&filter)
+            })
+            .collect();
+        let extra = 1 + usize::from(wait_row.is_some());
+
         let mut pick = None;
         let list = egui::ScrollArea::vertical()
             .id_salt("processes")
             .max_height(list_height)
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let all = selected.is_none() && !waiting;
-                if pressed(side_row(ui, all, "All processes", "", None)) {
-                    pick = Some(None);
-                }
-                // A program that is not running yet can be waited for.
-                let typed = self.process_filter.trim();
-                if !typed.is_empty() && model.opened.is_none() && !waiting {
-                    let program = crate::profile::program_file_name(typed);
-                    let label = format!("Wait for {program} to start  ");
-                    let row = side_row(ui, false, &label, "records everything", None)
-                        .on_hover_text(
-                            "Start the program after this. pdbtop picks it the moment it \
-                         starts and records its CPU and heap memory from then.",
-                        );
-                    if pressed(row) {
-                        self.send(Command::WaitForStart(Some(program)));
-                    }
-                }
-                let filter = self.process_filter.to_lowercase();
-                for pid in &self.process_order {
-                    let Some(process) = by_pid.get(pid) else {
-                        continue;
-                    };
-                    if !filter.is_empty()
-                        && !process.name.to_lowercase().contains(&filter)
-                        && !process.pid.to_string().starts_with(&filter)
-                    {
+            // Only the rows on screen are drawn.
+            .show_rows(ui, ROW_HEIGHT, extra + shown.len(), |ui, range| {
+                for index in range {
+                    if index == 0 {
+                        let all = selected.is_none() && !waiting;
+                        if pressed(side_row(ui, all, "All processes", "", None)) {
+                            pick = Some(None);
+                        }
                         continue;
                     }
+                    // A program that is not running yet can be waited for.
+                    if let Some(program) = wait_row.as_ref().filter(|_| index == 1) {
+                        let label = format!("Wait for {program} to start  ");
+                        let row = side_row(ui, false, &label, "records everything", None)
+                            .on_hover_text(
+                                "Start the program after this. pdbtop picks it the moment \
+                                 it starts and records its CPU and heap memory from then.",
+                            );
+                        if pressed(row) {
+                            self.send(Command::WaitForStart(Some(program.clone())));
+                        }
+                        continue;
+                    }
+                    let process = shown[index - extra];
                     let label = format!("{}  ", process.name);
                     let mut detail = process.pid.to_string();
                     if process.is_32_bit {
                         detail.push_str("  32-bit");
                     }
                     let cpu = (process.cpu_percent >= 0.05).then_some(process.cpu_percent);
-                    let picked = !waiting && selected == Some(*pid);
+                    let picked = !waiting && selected == Some(process.pid);
                     let row = side_row(ui, picked, &label, &detail, cpu);
                     if pressed(row) {
-                        pick = Some(Some(*pid));
+                        pick = Some(Some(process.pid));
                     }
                 }
             });
@@ -821,10 +833,9 @@ impl App {
             .cpu_rows
             .first()
             .map_or(1.0, |row| row.total_percent.max(0.01));
-        let rows: Vec<TableRow> = model
-            .cpu_rows
-            .iter()
-            .map(|row| TableRow {
+        let row_at = |index: usize| {
+            let row = &model.cpu_rows[index];
+            TableRow {
                 key: RowKey {
                     pid: row.pid,
                     function: row.function.clone(),
@@ -841,13 +852,20 @@ impl App {
                     row.module.clone(),
                     format!("{} ({})", row.process, row.pid),
                 ],
-            })
-            .collect();
-        if rows.is_empty() {
+            }
+        };
+        if model.cpu_rows.is_empty() {
             empty_note(ui, "Waiting for samples...");
             return;
         }
-        if let Some(key) = table(ui, "cpu", &fixed, &rows, model.row.as_ref()) {
+        if let Some(key) = table(
+            ui,
+            "cpu",
+            &fixed,
+            model.cpu_rows.len(),
+            model.row.as_ref(),
+            row_at,
+        ) {
             self.send(Command::SelectRow(Some(key)));
         }
     }
@@ -945,11 +963,9 @@ impl App {
             .map(|row| row.live_bytes)
             .max()
             .map_or(1.0, |bytes| bytes.max(1) as f64);
-        let rows: Vec<TableRow> = model
-            .heap_rows
-            .iter()
-            .enumerate()
-            .map(|(index, row)| TableRow {
+        let row_at = |index: usize| {
+            let row = &model.heap_rows[index];
+            TableRow {
                 key: RowKey {
                     pid: row.pid,
                     function: row.function.clone(),
@@ -974,15 +990,22 @@ impl App {
                     source_text(&row.file, row.line),
                     row.module.clone(),
                 ],
-            })
-            .collect();
-        if rows.is_empty() {
+            }
+        };
+        if model.heap_rows.is_empty() {
             let note = model.heap_note.as_deref();
             empty_note(ui, note.unwrap_or("Waiting for the first allocations..."));
             self.heap_from_start(ui, model, name);
             return;
         }
-        if let Some(key) = table(ui, "heap", &columns, &rows, model.row.as_ref()) {
+        if let Some(key) = table(
+            ui,
+            "heap",
+            &columns,
+            model.heap_rows.len(),
+            model.row.as_ref(),
+            row_at,
+        ) {
             self.send(Command::SelectRow(Some(key)));
         }
     }
@@ -1133,10 +1156,9 @@ impl App {
             .wait_rows
             .first()
             .map_or(1.0, |row| row.stats.total.max(1) as f64);
-        let rows: Vec<TableRow> = model
-            .wait_rows
-            .iter()
-            .map(|row| TableRow {
+        let row_at = |index: usize| {
+            let row = &model.wait_rows[index];
+            TableRow {
                 key: RowKey {
                     pid: row.pid,
                     function: row.function.clone(),
@@ -1154,16 +1176,23 @@ impl App {
                     source_text(&row.file, row.line),
                     row.module.clone(),
                 ],
-            })
-            .collect();
-        if rows.is_empty() {
+            }
+        };
+        if model.wait_rows.is_empty() {
             empty_note(
                 ui,
                 "No waits yet. They show up a few seconds after they happen.",
             );
             return;
         }
-        if let Some(key) = table(ui, "waits", &columns, &rows, model.row.as_ref()) {
+        if let Some(key) = table(
+            ui,
+            "waits",
+            &columns,
+            model.wait_rows.len(),
+            model.row.as_ref(),
+            row_at,
+        ) {
             self.send(Command::SelectRow(Some(key)));
         }
     }
@@ -1270,10 +1299,9 @@ impl App {
                 "-".to_string()
             }
         };
-        let rows: Vec<TableRow> = model
-            .thread_rows
-            .iter()
-            .map(|row| TableRow {
+        let row_at = |index: usize| {
+            let row = &model.thread_rows[index];
+            TableRow {
                 key: RowKey {
                     pid: model.selected.unwrap_or(0),
                     function: row.tid.to_string(),
@@ -1297,13 +1325,20 @@ impl App {
                     }),
                     row.doing.clone(),
                 ],
-            })
-            .collect();
-        if rows.is_empty() {
+            }
+        };
+        if model.thread_rows.is_empty() {
             empty_note(ui, "No threads seen yet.");
             return;
         }
-        if let Some(key) = table(ui, "threads", &columns, &rows, model.row.as_ref()) {
+        if let Some(key) = table(
+            ui,
+            "threads",
+            &columns,
+            model.thread_rows.len(),
+            model.row.as_ref(),
+            row_at,
+        ) {
             self.send(Command::SelectRow(Some(key)));
         }
     }
@@ -1412,13 +1447,15 @@ struct TableRow {
     cells: Vec<String>,
 }
 
-/// Draws a sortable-looking table and returns the row the user clicked.
+/// Draws a table of `count` rows, made by `row_at`, and returns the row
+/// the user clicked.
 fn table(
     ui: &mut Ui,
     id: &str,
     columns: &[Column],
-    rows: &[TableRow],
+    count: usize,
     selected: Option<&RowKey>,
+    row_at: impl Fn(usize) -> TableRow,
 ) -> Option<RowKey> {
     let width = ui.available_width();
     let fixed: f32 = columns.iter().map(|c| c.width).sum();
@@ -1453,8 +1490,10 @@ fn table(
     egui::ScrollArea::vertical()
         .id_salt(id)
         .auto_shrink([false, false])
-        .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
-            for row in &rows[range] {
+        .show_rows(ui, ROW_HEIGHT, count, |ui, range| {
+            // Only the rows on screen are made, so a table with thousands
+            // of rows costs no more to draw than one that fits.
+            for row in range.map(&row_at) {
                 let (rect, response) =
                     ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::click());
                 let is_selected = selected == Some(&row.key);
