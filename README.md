@@ -515,6 +515,13 @@ Addresses are turned into names and lines with DbgHelp, and only for the
 addresses that actually show up, so a large PDB costs nothing until one of
 its functions gets hot.
 
+Windows 10 takes a call stack for every sample of every process and has no
+way to limit that to one. Once a process is picked (or a program is waited
+for), pdbtop keeps only that process's stacks and just counts the samples of
+the others, for the CPU column of the process list. Keeping, sorting and
+looking up every stack on the machine was most of pdbtop's own work. With
+"All processes" picked, every stack is kept.
+
 It uses private "system logger" sessions, so it does not take the shared
 "NT Kernel Logger" away from other tools. The sessions are stopped on
 exit, on Ctrl+C and when the console window is closed. Recording a program

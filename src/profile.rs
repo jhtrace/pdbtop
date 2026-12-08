@@ -78,7 +78,17 @@ impl Recorder {
             return;
         };
         // Process 0 is the idle process. It is already counted by add_sample.
-        if stack.process_id == 0 || stack.frames.is_empty() {
+        if stack.process_id == 0 {
+            return;
+        }
+        // A process outside the focus: its share of the CPU still counts,
+        // for the process list, but not where it was.
+        if stack.frames.is_empty() {
+            *self
+                .tick
+                .stacks
+                .entry((stack.process_id, Vec::new()))
+                .or_default() += 1;
             return;
         }
         self.tick
@@ -466,6 +476,10 @@ pub fn build_report(window: &Window, filter: &Filter, resolver: &mut dyn Resolve
             continue;
         }
         *process_samples.entry(pid).or_default() += count;
+        // Sampled while another process was in focus: no stack to show.
+        if frames.is_empty() {
+            continue;
+        }
         let leaf = leaf(pid, frames, resolver);
         *leaf_samples.entry((pid, leaf)).or_default() += count;
     }
@@ -675,6 +689,24 @@ mod tests {
         );
         assert_eq!(tick.stacks.get(&(7, vec![0x1000])), Some(&1));
         assert_eq!(tick.stacks.len(), 2);
+    }
+
+    /// A process outside the focus comes without frames: it counts for
+    /// the process's share of the CPU, but makes no row.
+    #[test]
+    fn processes_outside_the_focus_are_only_counted() {
+        let mut recorder = Recorder::default();
+        recorder.add_sample(sample(1));
+        recorder.add_sample(sample(2));
+        recorder.add_stack(stack(1, 7, 1, &[0x1000, 0x3000]));
+        recorder.add_stack(stack(2, 9, 2, &[]));
+        let mut window = Window::new(Period::All);
+        window.push(recorder.take_tick());
+
+        let busy = window.process_samples();
+        assert_eq!(busy.get(&9), Some(&1));
+        let report = build_report(&window, &Filter::default(), &mut FakeResolver);
+        assert!(report.rows.iter().all(|row| row.pid == 7));
     }
 
     #[test]

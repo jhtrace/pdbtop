@@ -387,6 +387,13 @@ fn run_on_this_machine(options: &Options, args: &Args) -> Result<(), String> {
         return record_next_start(&symbol_folders, options, args);
     }
     let mut system = windows::WindowsSystem::start(&symbol_folders, &options.filter, args.heap)?;
+    // Only the picked process's call stacks are kept, which is much
+    // lighter on a busy machine.
+    match (options.filter.pid, &options.filter.name) {
+        (Some(pid), _) => system.focus(&[pid], None),
+        (None, Some(name)) => system.focus(&[], Some(&profile::program_file_name(name))),
+        (None, None) => {}
+    }
     if args.waits {
         system.start_waits(&windows::find_filter_pids(&options.filter)?)?;
     }
@@ -403,6 +410,7 @@ fn record_next_start(
     let program = profile::program_file_name(args.name.as_deref().unwrap_or_default());
     let mut system = windows::WindowsSystem::start(symbol_folders, &Filter::default(), false)?;
     let running = windows::find_pids(&program);
+    system.focus(&[], Some(&program));
     // Everything is turned on before the program starts, so nothing from
     // its first moments is missed.
     system.trace_heap_from_start(&program)?;

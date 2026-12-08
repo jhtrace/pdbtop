@@ -4,6 +4,7 @@
 //! of the shared "NT Kernel Logger", so pdbtop does not fight with other
 //! tools that use that one.
 
+use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use windows_sys::Win32::System::Diagnostics::Etw::{
@@ -11,6 +12,7 @@ use windows_sys::Win32::System::Diagnostics::Etw::{
 };
 use windows_sys::core::GUID;
 
+use super::process::process_name;
 use super::session::{
     STACK_WALK_GUID, STACK_WALK_OPCODE, Session, SessionProperties, raw_event, same_guid,
 };
@@ -34,6 +36,51 @@ const MIN_BUFFERS: u32 = 32;
 /// The ETW callback has no way to carry our own state, so samples go into
 /// this shared recorder.
 static RECORDER: LazyLock<Mutex<Recorder>> = LazyLock::new(|| Mutex::new(Recorder::default()));
+
+/// The processes whose call stacks are kept. Windows takes a stack for
+/// every sample of every process and cannot be told otherwise before
+/// Windows 11, but keeping, sorting and looking up the stacks of the whole
+/// machine is most of pdbtop's own work. Other processes are only counted.
+static FOCUS: LazyLock<Mutex<Option<Focus>>> = LazyLock::new(|| Mutex::new(None));
+
+struct Focus {
+    pids: HashSet<u32>,
+    /// A program (like `app.exe`) whose processes are kept as soon as
+    /// they show up, so one that starts is not missed.
+    program: Option<String>,
+    /// Processes already compared with `program`.
+    checked: HashSet<u32>,
+}
+
+impl Focus {
+    fn wants(&mut self, pid: u32) -> bool {
+        if self.pids.contains(&pid) {
+            return true;
+        }
+        let Some(program) = &self.program else {
+            return false;
+        };
+        if self.checked.len() > 100_000 {
+            self.checked.clear();
+        }
+        if self.checked.insert(pid) && process_name(pid).eq_ignore_ascii_case(program) {
+            self.pids.insert(pid);
+            return true;
+        }
+        false
+    }
+}
+
+/// Keeps call stacks only for `pids` and the processes of `program`.
+/// Neither keeps the stacks of every process.
+pub fn focus(pids: &[u32], program: Option<&str>) {
+    let focus = (!pids.is_empty() || program.is_some()).then(|| Focus {
+        pids: pids.iter().copied().collect(),
+        program: program.map(str::to_string),
+        checked: HashSet::new(),
+    });
+    *FOCUS.lock().unwrap_or_else(|p| p.into_inner()) = focus;
+}
 
 pub struct CpuSession {
     _session: Session,
@@ -78,8 +125,16 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
         }
     } else if same_guid(&event.provider, &STACK_WALK_GUID)
         && event.opcode == STACK_WALK_OPCODE
-        && let Some(stack) = parse_stack_walk(event.data, event.pointer_size)
+        && let Some(mut stack) = parse_stack_walk(event.data, event.pointer_size)
     {
+        let wanted = FOCUS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_mut()
+            .is_none_or(|focus| focus.wants(stack.process_id));
+        if !wanted {
+            stack.frames.clear();
+        }
         lock_recorder().add_stack(stack);
     }
 }

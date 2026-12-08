@@ -401,6 +401,9 @@ impl System for Taped {
         self.watched = pid;
         self.inner.watch(pid);
     }
+    fn focus(&mut self, pids: &[u32], program: Option<&str>) {
+        self.inner.focus(pids, program);
+    }
     fn sampling_note(&mut self) -> Option<String> {
         self.inner.sampling_note()
     }
