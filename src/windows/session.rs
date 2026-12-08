@@ -140,8 +140,9 @@ fn stop_session(name: &str) {
 }
 
 /// Sets how often every CPU is sampled, in 100 ns units. This is a
-/// setting of the whole machine, not of one session.
-pub fn set_profile_interval(session: CONTROLTRACE_HANDLE, interval: u32) -> Result<(), String> {
+/// setting of the whole machine, so it takes no session (Windows answers
+/// error 87 when given one).
+pub fn set_profile_interval(interval: u32) -> Result<(), String> {
     let interval = TRACE_PROFILE_INTERVAL {
         Source: 0,
         Interval: interval,
@@ -149,7 +150,7 @@ pub fn set_profile_interval(session: CONTROLTRACE_HANDLE, interval: u32) -> Resu
     // SAFETY: the pointer and length describe `interval`.
     let status = unsafe {
         TraceSetInformation(
-            session,
+            CONTROLTRACE_HANDLE { Value: 0 },
             TraceSampledProfileIntervalInfo,
             (&raw const interval).cast(),
             mem::size_of_val(&interval) as u32,
@@ -162,7 +163,6 @@ pub fn set_profile_interval(session: CONTROLTRACE_HANDLE, interval: u32) -> Resu
 }
 
 unsafe extern "system" fn on_console_close(_event: u32) -> i32 {
-    // The sample rate is put back first, while the session still runs.
     super::cpu::undo_rate();
     for name in SESSION_NAMES {
         stop_session(name);
