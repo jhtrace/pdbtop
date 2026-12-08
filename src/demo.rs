@@ -233,6 +233,9 @@ impl Resolver for DemoSystem {
 }
 
 impl System for DemoSystem {
+    fn set_sample_rate(&mut self, _per_second: u32) -> Result<(), String> {
+        Ok(())
+    }
     fn take_tick(&mut self) -> Tick {
         self.second += 1;
         self.allocate();

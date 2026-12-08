@@ -91,6 +91,10 @@ pub trait System: Resolver {
     /// `program`; other processes are only counted. No pids and no
     /// program keeps them all.
     fn focus(&mut self, _pids: &[u32], _program: Option<&str>) {}
+    /// Samples every CPU this many times a second.
+    fn set_sample_rate(&mut self, _per_second: u32) -> Result<(), String> {
+        Err("Changing the sample rate works on Windows only.".to_string())
+    }
     /// Why the picked process may show no samples, if the system knows.
     fn sampling_note(&mut self) -> Option<String> {
         None

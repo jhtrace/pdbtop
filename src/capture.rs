@@ -407,6 +407,9 @@ impl System for Taped {
     fn sampling_note(&mut self) -> Option<String> {
         self.inner.sampling_note()
     }
+    fn set_sample_rate(&mut self, per_second: u32) -> Result<(), String> {
+        self.inner.set_sample_rate(per_second)
+    }
     fn save(&mut self, path: &Path) -> Result<usize, String> {
         Taped::save(self, path)
     }

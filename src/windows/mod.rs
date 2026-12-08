@@ -142,6 +142,10 @@ impl System for WindowsSystem {
         self.cpu.take_tick()
     }
 
+    fn set_sample_rate(&mut self, per_second: u32) -> Result<(), String> {
+        self.cpu.set_rate(per_second)
+    }
+
     fn focus(&mut self, pids: &[u32], program: Option<&str>) {
         cpu::focus(pids, program);
     }

@@ -52,6 +52,8 @@ pub struct Settings {
     pub source_maps: Vec<String>,
     pub period: Period,
     pub heap: bool,
+    /// Samples a second on every CPU, when not the default.
+    pub sample_rate: Option<u32>,
     /// Wait for this program to start and record everything from then.
     pub wait_for: Option<String>,
     /// The file name, when showing a saved recording.
@@ -101,6 +103,7 @@ pub enum Command {
     Record(bool),
     /// Save what was recorded to this file.
     Save(PathBuf),
+    SampleRate(u32),
 }
 
 #[derive(Clone)]
@@ -203,6 +206,8 @@ pub struct Model {
     pub opened: Option<String>,
     /// How the last save went.
     pub save_message: Option<String>,
+    /// Samples a second on every CPU; None is Windows' default.
+    pub sample_rate: Option<u32>,
     pub view: View,
 
     pub busy_percent: f64,
@@ -507,6 +512,9 @@ impl Worker {
             }
         };
         self.state.started = true;
+        if let Some(per_second) = self.settings.sample_rate {
+            self.apply(Command::SampleRate(per_second), system.as_mut());
+        }
         self.pick_first_process(system.as_mut());
         let replay = system.replay_seconds();
         if replay > 0 {
@@ -851,6 +859,10 @@ impl Worker {
                 }
             }
             Command::Record(on) => self.record(on, system),
+            Command::SampleRate(per_second) => match system.set_sample_rate(per_second) {
+                Ok(()) => state.sample_rate = Some(per_second),
+                Err(error) => state.save_message = Some(error),
+            },
             Command::Save(path) => {
                 state.save_message = Some(match system.save(&path) {
                     Ok(seconds) => format!("Saved {seconds} s to {}", path.display()),

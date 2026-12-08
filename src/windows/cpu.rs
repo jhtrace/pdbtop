@@ -5,6 +5,7 @@
 //! tools that use that one.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use windows_sys::Win32::System::Diagnostics::Etw::{
@@ -15,6 +16,7 @@ use windows_sys::core::GUID;
 use super::process::process_name;
 use super::session::{
     STACK_WALK_GUID, STACK_WALK_OPCODE, Session, SessionProperties, raw_event, same_guid,
+    set_profile_interval,
 };
 use crate::events::{parse_sample, parse_stack_walk};
 use crate::profile::{Recorder, Tick};
@@ -86,6 +88,12 @@ pub struct CpuSession {
     _session: Session,
 }
 
+/// Windows samples every CPU once a millisecond unless told otherwise.
+const DEFAULT_INTERVAL: u32 = 10_000;
+
+/// pdbtop changed the sample rate. Kept here so Ctrl+C can put it back.
+static RATE_CHANGED: AtomicBool = AtomicBool::new(false);
+
 impl CpuSession {
     /// Starts sampling every CPU (about 1000 times a second each) with
     /// call stacks. Needs an elevated process.
@@ -109,8 +117,32 @@ impl CpuSession {
         Ok(CpuSession { _session: session })
     }
 
+    /// Samples every CPU `per_second` times a second. Fewer samples make
+    /// pdbtop and Windows lighter, at the cost of detail. The rate is a
+    /// setting of the whole machine, so it is put back on exit.
+    pub fn set_rate(&mut self, per_second: u32) -> Result<(), String> {
+        let interval = 10_000_000 / per_second.clamp(10, 8000);
+        set_profile_interval(interval)?;
+        RATE_CHANGED.store(interval != DEFAULT_INTERVAL, Ordering::Relaxed);
+        Ok(())
+    }
+
     pub fn take_tick(&self) -> Tick {
         lock_recorder().take_tick()
+    }
+}
+
+/// Puts back Windows' default sample rate if pdbtop changed it. Called
+/// when pdbtop closes, also on Ctrl+C or when its console window is closed.
+pub fn undo_rate() {
+    if RATE_CHANGED.swap(false, Ordering::Relaxed) {
+        let _ = set_profile_interval(DEFAULT_INTERVAL);
+    }
+}
+
+impl Drop for CpuSession {
+    fn drop(&mut self) {
+        undo_rate();
     }
 }
 
