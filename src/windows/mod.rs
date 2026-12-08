@@ -142,6 +142,10 @@ impl System for WindowsSystem {
         self.cpu.take_tick()
     }
 
+    fn focus(&mut self, pids: &[u32], program: Option<&str>) {
+        cpu::focus(pids, program);
+    }
+
     fn memory(&mut self, pid: u32) -> Option<Memory> {
         process::memory(pid)
     }

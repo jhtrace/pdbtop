@@ -87,6 +87,10 @@ pub trait System: Resolver {
     /// Tells a system that samples only some processes which one is
     /// picked now. Systems that sample everything ignore it.
     fn watch(&mut self, _pid: Option<u32>) {}
+    /// Keeps call stacks only for these processes and every process of
+    /// `program`; other processes are only counted. No pids and no
+    /// program keeps them all.
+    fn focus(&mut self, _pids: &[u32], _program: Option<&str>) {}
     /// Why the picked process may show no samples, if the system knows.
     fn sampling_note(&mut self) -> Option<String> {
         None

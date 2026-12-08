@@ -316,6 +316,7 @@ pub fn spawn(
             heap_protected: false,
             waiting: None,
             following: None,
+            focus: None,
             alive_pids: HashSet::new(),
             heap_trend: HeapTrend::default(),
             heap_now: None,
@@ -460,6 +461,9 @@ struct Worker {
     /// the process picked exits (a launcher that starts the program
     /// again, say), the next one is picked.
     following: Option<(String, Vec<u32>)>,
+    /// The processes and program whose call stacks are kept, as last
+    /// told to the system.
+    focus: Option<(Vec<u32>, Option<String>)>,
     /// The processes running at the last update.
     alive_pids: HashSet<u32>,
     /// What each heap row held over time, to see which keep growing.
@@ -645,6 +649,7 @@ impl Worker {
         });
         self.state.selected = pid;
         system.watch(pid);
+        self.update_focus(system);
         if self.settings.heap && pid.is_some() {
             self.apply(Command::TrackHeap(true), system);
         }
@@ -668,6 +673,27 @@ impl Worker {
             if let Some(pid) = self.state.selected {
                 self.update_threads(pid, system);
             }
+        }
+        self.update_focus(system);
+    }
+
+    /// Keeps call stacks only for the picked process and the program
+    /// waited for or followed, which makes sampling much lighter on a
+    /// busy machine. With all processes shown, every stack is kept.
+    fn update_focus(&mut self, system: &mut dyn System) {
+        if self.state.opened.is_some() {
+            return;
+        }
+        let pids: Vec<u32> = self.state.selected.into_iter().collect();
+        let program = self
+            .waiting
+            .as_ref()
+            .or(self.following.as_ref())
+            .map(|(program, _)| program.clone());
+        let focus = (pids, program);
+        if self.focus.as_ref() != Some(&focus) {
+            system.focus(&focus.0, focus.1.as_deref());
+            self.focus = Some(focus);
         }
     }
 
