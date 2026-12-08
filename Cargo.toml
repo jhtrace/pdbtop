@@ -1,6 +1,6 @@
 [package]
 name = "pdbtop"
-version = "0.7.2"
+version = "0.7.3"
 edition = "2024"
 description = "Find the functions that use CPU, leak memory and wait on Windows, with source lines from your PDBs"
 license = "MIT"
