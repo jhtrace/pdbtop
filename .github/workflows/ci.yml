@@ -53,6 +53,17 @@ jobs:
           $history = Get-Content report.txt | Where-Object { $_ -match "^\s+4096\s+history\s" }
           if (-not $history) { throw "expected the 4096 byte history array among the locals" }
 
+      - name: Fewer samples a second with --rate
+        shell: pwsh
+        run: |
+          $busy = Start-Process -FilePath tests\busy\busy.exe -ArgumentList 30 -PassThru
+          Start-Sleep -Seconds 2
+          .\target\release\pdbtop.exe --name busy --rate 100 --seconds 5 --top 5 | Tee-Object -FilePath rate.txt
+          if ($LASTEXITCODE -ne 0) { throw "pdbtop --rate failed" }
+          Stop-Process -Id $busy.Id -ErrorAction SilentlyContinue
+          $first = (Get-Content rate.txt | Where-Object { $_ -match "busy.exe \(" } | Select-Object -First 1)
+          if ($first -notmatch "burn_cpu") { throw "expected burn_cpu at 100 samples a second too, got: $first" }
+
       - name: Find the code holding heap memory with pdbtop --heap
         shell: pwsh
         run: |

@@ -5,16 +5,19 @@
 //! tools that use that one.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use windows_sys::Win32::System::Diagnostics::Etw::{
-    CLASSIC_EVENT_ID, EVENT_RECORD, EVENT_TRACE_FLAG_PROFILE, EVENT_TRACE_SYSTEM_LOGGER_MODE,
+    CLASSIC_EVENT_ID, CONTROLTRACE_HANDLE, EVENT_RECORD, EVENT_TRACE_FLAG_PROFILE,
+    EVENT_TRACE_SYSTEM_LOGGER_MODE,
 };
 use windows_sys::core::GUID;
 
 use super::process::process_name;
 use super::session::{
     STACK_WALK_GUID, STACK_WALK_OPCODE, Session, SessionProperties, raw_event, same_guid,
+    set_profile_interval,
 };
 use crate::events::{parse_sample, parse_stack_walk};
 use crate::profile::{Recorder, Tick};
@@ -83,8 +86,15 @@ pub fn focus(pids: &[u32], program: Option<&str>) {
 }
 
 pub struct CpuSession {
-    _session: Session,
+    session: Session,
 }
+
+/// Windows samples every CPU once a millisecond unless told otherwise.
+const DEFAULT_INTERVAL: u32 = 10_000;
+
+/// The session that changed the sample rate, or 0 when it is Windows'
+/// default. Kept here so Ctrl+C can put the rate back.
+static RATE_CHANGED_BY: AtomicU64 = AtomicU64::new(0);
 
 impl CpuSession {
     /// Starts sampling every CPU (about 1000 times a second each) with
@@ -106,11 +116,41 @@ impl CpuSession {
         }])?;
 
         session.spawn_reader(on_event)?;
-        Ok(CpuSession { _session: session })
+        Ok(CpuSession { session })
+    }
+
+    /// Samples every CPU `per_second` times a second. Fewer samples make
+    /// pdbtop and Windows lighter, at the cost of detail. The rate is a
+    /// setting of the whole machine, so it is put back on exit.
+    pub fn set_rate(&mut self, per_second: u32) -> Result<(), String> {
+        let interval = 10_000_000 / per_second.clamp(10, 8000);
+        set_profile_interval(self.session.handle, interval)?;
+        let changed_by = if interval == DEFAULT_INTERVAL {
+            0
+        } else {
+            self.session.handle.Value
+        };
+        RATE_CHANGED_BY.store(changed_by, Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn take_tick(&self) -> Tick {
         lock_recorder().take_tick()
+    }
+}
+
+/// Puts back Windows' default sample rate if pdbtop changed it. Called
+/// when pdbtop closes, also on Ctrl+C or when its console window is closed.
+pub fn undo_rate() {
+    let session = RATE_CHANGED_BY.swap(0, Ordering::Relaxed);
+    if session != 0 {
+        let _ = set_profile_interval(CONTROLTRACE_HANDLE { Value: session }, DEFAULT_INTERVAL);
+    }
+}
+
+impl Drop for CpuSession {
+    fn drop(&mut self) {
+        undo_rate();
     }
 }
 

@@ -128,6 +128,12 @@ struct Args {
     #[arg(long, num_args = 2, value_names = ["OLD", "NEW"])]
     compare: Vec<std::path::PathBuf>,
 
+    /// CPU samples a second on every CPU (Windows only). Fewer make the
+    /// machine and pdbtop lighter, at the cost of detail. Windows'
+    /// default is 1000.
+    #[arg(long, value_name = "PER_SECOND", value_parser = clap::value_parser!(u32).range(10..=8000))]
+    rate: Option<u32>,
+
     /// Print the running processes, id and name, and exit.
     #[arg(long)]
     list: bool,
@@ -253,6 +259,7 @@ fn run_window(args: &Args) -> Result<(), String> {
         source_maps: args.source_map.clone(),
         period: period(args),
         heap: args.heap,
+        sample_rate: args.rate,
         wait_for,
         opened: None,
     };
@@ -387,6 +394,9 @@ fn run_on_this_machine(options: &Options, args: &Args) -> Result<(), String> {
         return record_next_start(&symbol_folders, options, args);
     }
     let mut system = windows::WindowsSystem::start(&symbol_folders, &options.filter, args.heap)?;
+    if let Some(per_second) = args.rate {
+        system.set_sample_rate(per_second)?;
+    }
     // Only the picked process's call stacks are kept, which is much
     // lighter on a busy machine.
     match (options.filter.pid, &options.filter.name) {
@@ -409,6 +419,9 @@ fn record_next_start(
 ) -> Result<(), String> {
     let program = profile::program_file_name(args.name.as_deref().unwrap_or_default());
     let mut system = windows::WindowsSystem::start(symbol_folders, &Filter::default(), false)?;
+    if let Some(per_second) = args.rate {
+        system.set_sample_rate(per_second)?;
+    }
     let running = windows::find_pids(&program);
     system.focus(&[], Some(&program));
     // Everything is turned on before the program starts, so nothing from

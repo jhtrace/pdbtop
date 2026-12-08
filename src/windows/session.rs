@@ -14,8 +14,9 @@ use windows_sys::Win32::System::Diagnostics::Etw::{
     EVENT_HEADER_FLAG_64_BIT_HEADER, EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW,
     EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, OpenTraceW,
     PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_RAW_TIMESTAMP,
-    PROCESS_TRACE_MODE_REAL_TIME, ProcessTrace, StartTraceW, TraceSetInformation,
-    TraceStackTracingInfo, WNODE_FLAG_TRACED_GUID,
+    PROCESS_TRACE_MODE_REAL_TIME, ProcessTrace, StartTraceW, TRACE_PROFILE_INTERVAL,
+    TraceSampledProfileIntervalInfo, TraceSetInformation, TraceStackTracingInfo,
+    WNODE_FLAG_TRACED_GUID,
 };
 use windows_sys::core::GUID;
 
@@ -138,7 +139,31 @@ fn stop_session(name: &str) {
     }
 }
 
+/// Sets how often every CPU is sampled, in 100 ns units. This is a
+/// setting of the whole machine, not of one session.
+pub fn set_profile_interval(session: CONTROLTRACE_HANDLE, interval: u32) -> Result<(), String> {
+    let interval = TRACE_PROFILE_INTERVAL {
+        Source: 0,
+        Interval: interval,
+    };
+    // SAFETY: the pointer and length describe `interval`.
+    let status = unsafe {
+        TraceSetInformation(
+            session,
+            TraceSampledProfileIntervalInfo,
+            (&raw const interval).cast(),
+            mem::size_of_val(&interval) as u32,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(format!("could not change the sample rate (error {status})"));
+    }
+    Ok(())
+}
+
 unsafe extern "system" fn on_console_close(_event: u32) -> i32 {
+    // The sample rate is put back first, while the session still runs.
+    super::cpu::undo_rate();
     for name in SESSION_NAMES {
         stop_session(name);
     }

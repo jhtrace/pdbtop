@@ -261,10 +261,14 @@ impl eframe::App for App {
             self.send(Command::Pause(!model.paused));
         }
 
-        egui::Panel::bottom("status")
+        let picked_rate = egui::Panel::bottom("status")
             .exact_size(24.0)
             .frame(egui::Frame::new().fill(status_color(&model)))
-            .show(ui, |ui| status_bar(ui, &model));
+            .show(ui, |ui| status_bar(ui, &model))
+            .inner;
+        if let Some(rate) = picked_rate {
+            self.send(Command::SampleRate(rate));
+        }
 
         egui::Panel::left("activity")
             .exact_size(48.0)
@@ -2136,7 +2140,13 @@ fn status_color(model: &Model) -> Color32 {
     }
 }
 
-fn status_bar(ui: &mut Ui, model: &Model) {
+/// Samples a second on each CPU, as Windows takes them unless told otherwise.
+const DEFAULT_RATE: u32 = 1000;
+const RATES: [u32; 4] = [1000, 500, 250, 100];
+
+/// Draws the status bar. Returns the sample rate if one was picked.
+fn status_bar(ui: &mut Ui, model: &Model) -> Option<u32> {
+    let mut picked = None;
     ui.horizontal_centered(|ui| {
         ui.add_space(10.0);
         let white = |text: String| RichText::new(text).color(TEXT_BRIGHT).size(12.0);
@@ -2150,6 +2160,30 @@ fn status_bar(ui: &mut Ui, model: &Model) {
             "Sampling"
         };
         ui.label(white(state.to_string()));
+        if model.started && model.opened.is_none() {
+            let rate = model.sample_rate.unwrap_or(DEFAULT_RATE);
+            ui.menu_button(white(format!("{rate}/s")), |ui| {
+                ui.label(
+                    RichText::new(
+                        "Samples a second on each CPU. Fewer is lighter for the machine.",
+                    )
+                    .color(TEXT_DIM),
+                );
+                for choice in RATES {
+                    let label = if choice == DEFAULT_RATE {
+                        format!("{choice} (Windows default)")
+                    } else {
+                        choice.to_string()
+                    };
+                    if ui.radio(rate == choice, label).clicked() {
+                        picked = Some(choice);
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("How often each CPU is sampled. Click to change.");
+        }
         ui.add_space(14.0);
         ui.label(white(format!("CPU {:.1}%", model.busy_percent)));
         ui.add_space(14.0);
@@ -2186,6 +2220,7 @@ fn status_bar(ui: &mut Ui, model: &Model) {
             }));
         });
     });
+    picked
 }
 
 /// Where to save a recording: picked in a dialog on Windows, else a new

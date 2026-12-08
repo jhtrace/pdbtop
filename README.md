@@ -195,6 +195,7 @@ pdbtop --demo               made-up data, to try it without admin rights
 pdbtop --tui --name myapp   the live view in the terminal instead
 pdbtop --tui --name myapp --heap    also show which call stacks hold heap memory
 pdbtop --name myapp --seconds 10    sample for 10 seconds, print a text report
+pdbtop --name myapp --rate 250    take 250 samples a second instead of 1000, lighter on a slow machine
 pdbtop --name myapp --seconds 60 --save run.pdbtop    record without a window, look later
 pdbtop --open run.pdbtop    open a saved recording
 pdbtop --open run.pdbtop --report    print a saved recording as a text report
@@ -521,6 +522,13 @@ for), pdbtop keeps only that process's stacks and just counts the samples of
 the others, for the CPU column of the process list. Keeping, sorting and
 looking up every stack on the machine was most of pdbtop's own work. With
 "All processes" picked, every stack is kept.
+
+Taking those stacks still costs Windows itself, which matters on a slow
+machine or a VM. The sample rate in the status bar (`1000/s`, or `--rate`
+on the command line) takes fewer: at 250 a second Windows walks a quarter
+of the stacks, and the numbers are the same, only a little rougher. The
+rate is a setting of the whole machine, so pdbtop puts back Windows'
+default of 1000 when it closes.
 
 It uses private "system logger" sessions, so it does not take the shared
 "NT Kernel Logger" away from other tools. The sessions are stopped on
