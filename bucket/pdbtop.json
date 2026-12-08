@@ -1,12 +1,12 @@
 {
-    "version": "0.7.1",
+    "version": "0.7.2",
     "description": "Find the functions that use CPU, leak memory and wait on Windows, with source lines from your PDBs",
     "homepage": "https://github.com/jhtrace/pdbtop",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/jhtrace/pdbtop/releases/download/v0.7.1/pdbtop-v0.7.1-x86_64-windows.zip",
-            "hash": "c9c53062a2c5aa1159e065934cebe9e18b3ba9531ae82a3ea5894cf985e40b9d"
+            "url": "https://github.com/jhtrace/pdbtop/releases/download/v0.7.2/pdbtop-v0.7.2-x86_64-windows.zip",
+            "hash": "fcfd7b6b8a8e645818bf4a7da1f8d8c1adb9bf0f868bf1ac5534ad22ad173bff"
         }
     },
     "bin": "pdbtop.exe"
