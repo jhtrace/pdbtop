@@ -115,7 +115,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write # for npm provenance
+      id-token: write # npm trusted publishing (OIDC) and provenance
     steps:
       - uses: actions/setup-node@v4
         with:
@@ -131,10 +131,6 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "::notice::NPM_TOKEN is not set, skipping npm"
-            exit 0
-          fi
           chmod +x packages/npm/pdbtop-linux-x64/pdbtop packages/npm/pdbtop-darwin-*/pdbtop
           # The binaries first, so pdbtop never points at a missing one.
           for name in pdbtop-win32-x64 pdbtop-linux-x64 pdbtop-darwin-arm64 pdbtop-darwin-x64 pdbtop; do
