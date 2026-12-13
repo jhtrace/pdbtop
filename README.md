@@ -596,6 +596,10 @@ cargo build --release
 
 The exe is in `target\release\pdbtop.exe` and has no other dependencies.
 
+## Other tools
+
+By the same author: [buildwhy](https://github.com/jhtrace/buildwhy) tells you why the clean build of a CMake project is slow and what to fix first, and [crashwhy](https://github.com/jhtrace/crashwhy) opens a crash dump in the browser and shows why it crashed.
+
 ## License
 
 MIT
